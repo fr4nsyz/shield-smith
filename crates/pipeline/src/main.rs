@@ -177,14 +177,16 @@ fn z3_checks(z3: &Value) -> Vec<Check> {
 }
 
 fn behavior_checks(case: &Value, vm: &Value) -> Vec<Check> {
-    let Some(expect) = case["expect"].as_object() else {
+    let expect = case["expect"].as_object();
+    if expect.is_none_or(|e| e.is_empty()) {
         return vec![ck("behavior", "unchecked", "no behavior tests for this case")];
-    };
+    }
+    let expect = expect.unwrap();
     if vm.is_null() {
         return vec![ck("behavior", "unchecked", "test VM step did not run")];
     }
     let (base, got) = (&vm["baseline"], &vm["shielded"]);
-    if let Some(e) = got["_error"].as_str() {
+    if let Some(e) = got["_error"].as_str().filter(|e| !e.is_empty()) {
         return vec![ck("behavior", "failed", format!("test harness error: {e}"))];
     }
     let attack: Vec<&str> = case["attack"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();

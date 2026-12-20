@@ -1,0 +1,50 @@
+# The front-end app: an nginx that proxies /orders and /inventory to the two
+# internal services, so the cluster shows real service-to-service traffic.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-nginx
+  namespace: shieldsmith-demo
+data:
+  default.conf: |
+    server {
+      listen 8080;
+      location = /         { return 200 "shieldsmith demo app\n"; }
+      location /orders     { proxy_pass http://orders.shieldsmith-demo.svc.cluster.local/; }
+      location /inventory  { proxy_pass http://inventory.shieldsmith-demo.svc.cluster.local/; }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app
+  namespace: shieldsmith-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: app }
+  template:
+    metadata:
+      labels: { app: app }
+    spec:
+      containers:
+        - name: nginx
+          image: nginx:1.27-alpine
+          ports: [{ containerPort: 8080 }]
+          volumeMounts:
+            - { name: conf, mountPath: /etc/nginx/conf.d }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"], add: ["NET_BIND_SERVICE"] }
+      volumes:
+        - name: conf
+          configMap: { name: app-nginx }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: app
+  namespace: shieldsmith-demo
+spec:
+  selector: { app: app }
+  ports: [{ port: 80, targetPort: 8080 }]

@@ -1,0 +1,34 @@
+# The "compromised" workload. An ordinary unprivileged pod: no added
+# capabilities, non-root. It is where the operator runs the bad-case action.
+# The in-repo path-exercise binaries (built on the build VM, arm64 glibc) are
+# mounted read-only; ubuntu:24.04 matches their libc. For Dirty Wrap the
+# operator supplies the action; nothing here runs it.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workload
+  namespace: shieldsmith-demo
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: workload }
+  template:
+    metadata:
+      labels: { app: workload }
+    spec:
+      containers:
+        - name: shell
+          image: ubuntu:24.04
+          command: ["sleep", "infinity"]
+          volumeMounts:
+            - { name: tools, mountPath: /opt/shieldsmith, readOnly: true }
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10002
+            capabilities: { drop: ["ALL"] }
+      volumes:
+        - name: tools
+          hostPath:
+            path: /Users/fr4nsyz/vault/shield-smith/target/release
+            type: Directory

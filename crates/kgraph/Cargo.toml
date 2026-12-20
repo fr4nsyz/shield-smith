@@ -1,0 +1,15 @@
+[package]
+name = "kgraph"
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "kgraph"
+path = "src/main.rs"
+
+[[bin]]
+name = "kgraph-cc"
+path = "src/bin/cc.rs"
+
+[dependencies]
+serde_json.workspace = true

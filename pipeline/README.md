@@ -9,7 +9,7 @@ Writer plus independent checks, in Rust. See the root README for the design.
 | `shieldsmith-build` | Ubuntu 24.04, 6.8.0-134 | Builds everything (Rust 1.98.1 via rustup, clang 18, z3 4.8.12, bpftool). Only the repo is mounted, writable. |
 | `shieldsmith` | 6.8.0-134 (has most fixes) | Default test VM |
 | `shieldsmith-ga` | 6.8.0-31, the Ubuntu 24.04 release kernel | Test VM without the AF_ALG fix (CVE-2025-39964) |
-| `shieldsmith-unfixed` | v7.2 with `kernels/v7.2-unfixed.patch` | Test VM without the AF_ALG and overlayfs copy-up fixes |
+| (planned) | v7.2 with `kernels/v7.2-unfixed.patch` | Test VM without the AF_ALG and overlayfs copy-up fixes. The kernel build has not succeeded yet. |
 
 The host (Mac) runs only `driver/`, which uses the standard library and nothing else. Its job:
 - run `limactl shell` on each VM in turn;
@@ -37,8 +37,19 @@ driver/target/release/shieldsmith-driver loop pipeline/cases/<cve> [rounds]
 - `tests`: the behavior test binary, from `crates/casetests`.
 - `expect`: the result each test must give with the shield loaded.
 - `attack`: which of those tests are the attack. If the attack is already refused without the shield, that test is reported as "not observable" rather than passed.
-- `spec`: optional, for the z3 check.
-- `coverage`: optional. Lists bypass paths found by manual tracing. If every denying hook of a shield is one that a listed path skips, the coverage check fails.
+- `spec`: optional, path to the spec for the z3 check. `spec_reviewed: false` marks a spec a person has not reviewed yet (the z3 results are labeled so).
+- `coverage.targets`: optional `[[file, function], ...]`, the bug sites for the coverage check. Default: the functions the fix diff changes.
+- `coverage.accepted`: optional `[{"route": ..., "reason": ...}]`, bypass routes a person reviewed and judged unable to carry the attack. `route` matches a substring of the route as the report prints it.
+- `coverage.automatic`: set to `false` for a multiplexed-syscall sink (see below); the graph check is skipped and `manual_trace` is reported instead.
+- `coverage.manual_trace`: notes from tracing by hand, used only when `automatic` is false, otherwise kept for comparison.
+
+### What automatic coverage can and cannot do
+
+The coverage check walks a call graph of the whole kernel (built once by `kernels/callgraph.sh`, which compiles v7.2 with `kgraph-cc` in place of clang to emit a call summary per file instead of an object) and asks: can a syscall reach the bug site without first running one of the shield's denying hooks? It is:
+
+- **Sound and automatic** when the bug sits at a chokepoint reached by a dedicated syscall path, e.g. AF_ALG (`af_alg_sendmsg`) and Dirty Wrap (`tls_clone_plaintext_msg`), both reached through `sendmsg`. Here it reproduced the known AF_ALG `sendmmsg` bypass with no hand input.
+- **An over-approximation** on data-dependent branches: it reported both `sendmsg` and `sendmmsg` as AF_ALG bypass routes, though only `sendmmsg`'s repeated-address case takes the no-security branch. Routes are "to review", cleared when the shield observes the route (fentry/kprobe/sys_enter) or a behavior test denies it.
+- **Not sound** for a multiplexed-syscall sink: `setsockopt`/`ioctl` are one syscall dispatching many operations behind an optname/cmd switch, and `sk_setsockopt` is also called kernel-internally, so the graph flags every caller as reaching the sink. reuseport is such a case and sets `coverage.automatic=false`.
 
 The writer never sees the case file, tests or spec, only the failures they produce.
 

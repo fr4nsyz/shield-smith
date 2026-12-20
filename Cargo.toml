@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/checker", "crates/casetests", "crates/pipeline"]
+members = ["crates/checker", "crates/casetests", "crates/pipeline", "crates/kgraph"]
 exclude = ["driver"]
 
 [workspace.package]

@@ -2,6 +2,7 @@
 //!
 //! check <case dir> <shield.bpf.c> <work dir>   run every check on one shield
 //! loop <case dir> [rounds]                     writer + checks until pass or stop
+//! spec <case dir> [rounds]                     spec author + validation; writes <case>/spec.draft.json
 //!
 //! Env: SHIELDSMITH_BUILD_VM (default shieldsmith-build); SHIELDSMITH_TEST_VM overrides the case's test_vm (default shieldsmith).
 
@@ -60,13 +61,6 @@ fn check(case: &Path, shield: &Path, work: &Path) -> String {
     fs::read_to_string(work.join("status")).unwrap_or_default()
 }
 
-/// First ```c fenced block in the reply.
-fn code_block(reply: &str) -> Option<String> {
-    let start = reply.find("```c\n").or_else(|| reply.find("```C\n"))? + 5;
-    let end = reply[start..].find("\n```")? + start;
-    Some(reply[start..end].to_string() + "\n")
-}
-
 /// A fresh writer session: no tools, no user settings, CLAUDE.md or memory, run from an empty directory.
 fn writer(prompt: &str, scratch: &Path) -> String {
     fs::create_dir_all(scratch).unwrap();
@@ -89,7 +83,7 @@ fn run_loop(case: &Path, rounds: usize) {
     if !ok {
         panic!("prompt failed: {base}");
     }
-    let stamp = Command::new("date").arg("+%Y%m%d-%H%M%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap();
+    let stamp = stamp();
     let name = case.file_name().unwrap().to_string_lossy().to_string();
     let run = repo().join("pipeline/runs").join(&name).join(&stamp);
     let scratch = std::env::temp_dir().join(format!("shieldsmith-writer-{name}-{stamp}"));
@@ -103,7 +97,7 @@ fn run_loop(case: &Path, rounds: usize) {
         eprintln!("[{name}] round {r}: writer");
         let reply = writer(&prompt, &scratch);
         fs::write(dir.join("reply.md"), &reply).unwrap();
-        let Some(code) = code_block(&reply) else {
+        let Some(code) = fenced(&reply, "c") else {
             verdict = "stopped: writer gave no code";
             break;
         };
@@ -129,6 +123,67 @@ fn run_loop(case: &Path, rounds: usize) {
     println!("{name}: {verdict}\n{}", run.display());
 }
 
+/// First fenced block in the reply with the given language tag.
+fn fenced(reply: &str, lang: &str) -> Option<String> {
+    let open = format!("```{lang}\n");
+    let start = reply.find(&open)? + open.len();
+    let end = reply[start..].find("\n```")? + start;
+    Some(reply[start..end].to_string() + "\n")
+}
+
+fn stamp() -> String {
+    Command::new("date").arg("+%Y%m%d-%H%M%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap()
+}
+
+/// Spec author (a fresh session, separate from any writer) drafts a spec; the build VM
+/// validates it; problems go back to the author. A valid draft is copied to the case for review.
+fn run_spec(case: &Path, rounds: usize) {
+    let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
+    let c = case.display().to_string();
+    let (ok, base) = shell(&bvm, &[&bin("shieldsmith"), "spec-prompt", &c]);
+    if !ok {
+        panic!("spec-prompt failed: {base}");
+    }
+    let name = case.file_name().unwrap().to_string_lossy().to_string();
+    let st = stamp();
+    let run = repo().join("pipeline/runs").join(&name).join(format!("spec-{st}"));
+    let scratch = std::env::temp_dir().join(format!("shieldsmith-spec-{name}-{st}"));
+    let mut prompt = base.clone();
+    let mut last = String::new();
+    let mut verdict = "stopped: round limit".to_string();
+    for r in 1..=rounds {
+        let dir = run.join(format!("round-{r}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prompt.txt"), &prompt).unwrap();
+        eprintln!("[{name}] spec round {r}: author");
+        let reply = writer(&prompt, &scratch);
+        fs::write(dir.join("reply.md"), &reply).unwrap();
+        let spec = fenced(&reply, "json").unwrap_or_default();
+        fs::write(dir.join("spec.json"), &spec).unwrap();
+        eprintln!("[{name}] spec round {r}: validation");
+        let (_, out) = shell(&bvm, &[&bin("shieldsmith"), "spec-check", &c, &dir.display().to_string()]);
+        print!("{out}");
+        let status = fs::read_to_string(dir.join("status")).unwrap_or_default();
+        let mut lines = status.lines();
+        let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
+        if res == "pass" {
+            fs::copy(dir.join("spec.json"), case.join("spec.draft.json")).unwrap();
+            fs::write(case.join("spec.draft.md"), format!("Drafted by a fresh AI session (run {}), validated mechanically, NOT reviewed by a person.\n\n{reply}", dir.strip_prefix(repo()).unwrap_or(&dir).display())).unwrap();
+            verdict = format!("pass: valid draft written to {}", case.join("spec.draft.json").display());
+            break;
+        }
+        if sig == last {
+            verdict = "stopped: same problems twice in a row".into();
+            break;
+        }
+        last = sig;
+        let fb = fs::read_to_string(dir.join("feedback.txt")).unwrap_or_default();
+        prompt = format!("{base}\n\nYour previous spec:\n```json\n{spec}```\n\nA validator found these problems:\n{fb}\nFix the spec. Reply in the same format.");
+    }
+    fs::write(run.join("verdict.txt"), format!("{verdict}\n")).unwrap();
+    println!("{name}: {verdict}\n{}", run.display());
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
@@ -136,8 +191,9 @@ fn main() {
             check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]));
         }
         Some("loop") if a.len() >= 3 => run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4)),
+        Some("spec") if a.len() >= 3 => run_spec(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(3)),
         _ => {
-            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | loop <case> [rounds]");
+            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | loop <case> [rounds] | spec <case> [rounds]");
             std::process::exit(2);
         }
     }

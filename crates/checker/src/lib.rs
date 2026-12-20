@@ -580,7 +580,7 @@ fn build_spec(spec: &Json, args: &[String], inc: &str) -> R<Spec> {
                 out.defs.push(format!("(assert (distinct {} {}))", v.smt(64), lit(0, 64)));
             }
         }
-        let width = 8 * hops.last().ok_or("empty field chain")?[2].as_u64().unwrap();
+        let width = hops.last().map(|h| 8 * h[2].as_u64().unwrap_or(8)).unwrap_or(64);
         out.defs.push(format!("(define-fun {name} () (_ BitVec {width}) {})", v.smt(64)));
         out.fields.push(name.clone());
     }

@@ -1,0 +1,88 @@
+# shield-smith
+
+Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check it independently of whoever wrote it, and report how far it can be trusted.
+
+## The problem
+
+A kernel CVE can sit unpatched for weeks while a fixed kernel is built, tested and rolled out. A shield closes that window: a small BPF program attached to a kernel security hook that refuses the exploit's trigger. Projects such as Shirudo already sign, distribute and attest shields. Shirudo's docs say it "establishes provenance, not correctness". Nothing checks that a shield actually works.
+
+A shield is correct only if all of these hold:
+
+1. **It denies the attack.** Every input that triggers the bug is refused.
+2. **It allows normal use.** Inputs that don't trigger the bug get through.
+3. **The attack passes through its hook.** There is no path from userspace to the bug that skips the hook the shield sits on.
+4. **Its definition of "attack" is right.** The rule matches every way the bug is reached, not just the one in the CVE text.
+5. **It loads and runs.** It compiles, the kernel verifier accepts it, and it returns valid values.
+
+Tests check only the inputs someone thought of. Existing BPF verifiers (the kernel verifier, PREVAIL and others) check memory safety, not whether the shield blocks the bug.
+
+### Evidence the problem is real
+
+All results come from an Ubuntu 24.04 VM (kernel 6.8, arm64) unless marked otherwise.
+
+- **Behavior tests passed a bypassable shield.** For CVE-2025-39964 (AF_ALG concurrent writes), both our shield and one from an independent AI blocked a second concurrent writer in every test. Both are still bypassed: `sendmmsg` skips the `socket_sendmsg` hook for later messages (net/socket.c:2668-2684 in v7.2). [experiments/shieldgen](experiments/shieldgen), [experiments/shieldgen-independent](experiments/shieldgen-independent)
+- **A shield written from the CVE text missed a route.** For CVE-2026-53362 (IPv6 splice), the text names UDP. L2TP over IPv6 reaches the same code as an unprivileged user (net/l2tp/l2tp_ip6.c:655). The z3 check found this; the VM tests did not. [experiments/shieldgen/cve-2026-53362-ipv6-splice](experiments/shieldgen/cve-2026-53362-ipv6-splice)
+- **AI-written shields fail in ways only real tools catch.** Fresh AI sessions, given one CVE each and no tools, produced:
+  - one shield that did not compile;
+  - one the kernel verifier rejected;
+  - one that loads but is bypassable;
+  - one that could not be tested on a patched kernel;
+  - no output for the fifth CVE.
+
+  [experiments/shieldgen-independent/README.md](experiments/shieldgen-independent/README.md)
+- **The z3 logic check catches wrong rules.** On the Copy Fail shield, it refuted all 7 deliberately broken variants with concrete inputs, and every result matched the in-kernel replay. [experiments/e1-copyfail](experiments/e1-copyfail)
+
+Scope:
+- Of 20 random 2026 kernel CVEs, 3 can be blocked precisely from a hook an attacker must pass. [experiments/hookability](experiments/hookability)
+- Of 20 actively exploited (CISA KEV) kernel CVEs, 8 can. [experiments/hookability-serious](experiments/hookability-serious)
+
+Shields are a tool for a subset of CVEs, not all of them.
+
+## How we solve it
+
+The writer (an AI) is never trusted. Separate checks each answer one of the questions above. Their concrete failures go back to the writer until the shield passes or the loop gives up.
+
+The checks and their rules come from a source other than the writer: the fix diff, a separate session, or a human. A writer that could edit the spec or tests could pass by weakening them.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    CVE[CVE text + fix diff] --> W[Writer]
+    W --> C[Compile + kernel verifier]
+    C --> B[Behavior tests in VM]
+    B --> Z[z3 logic check]
+    Z --> V[Coverage check]
+    V --> S{Stop?<br/>all pass / N rounds /<br/>same failure twice / no output}
+    S --> R[Report<br/>per check: proved, tested,<br/>unchecked, or failed]
+    C -. error text .-> W
+    B -. failing test .-> W
+    Z -. counterexample input .-> W
+    V -. path that skips hook .-> W
+```
+
+| Piece | Answers | Status | Where |
+|---|---|---|---|
+| Writer | Produce a shield from the CVE | Single-shot prompt only, no loop | [PROMPT.md](experiments/shieldgen-independent/PROMPT.md) |
+| Compile + verifier | Does it load? (5) | Manual scripts | [load-all.sh](experiments/shieldgen-independent/load-all.sh) |
+| Behavior tests | Blocks the trigger, allows normal use, on real syscalls (1, 2) | Hand-written per CVE | `run-vm.sh` and `replay.py` per CVE |
+| z3 logic check | For every input: attack denied, normal allowed (1, 2) | Works for a subset of BPF | [symexec.py](experiments/e1-copyfail/symexec.py) |
+| Spec | What counts as attack and normal (4) | Hand-written JSON per CVE | `spec*.json` |
+| Coverage check | Can the attack reach the bug without the hook? (3) | Manual source tracing | [e2-coverage](experiments/e2-coverage) |
+| Feedback loop | Retry with the failures until it passes | Not built | |
+| Report | How far to trust the shield | Not built | |
+
+The report gives one line per check, not a single score. A single score would hide checks that never ran.
+
+### Known limits
+
+- **Indirect calls.** The kernel calls many functions through pointers (`sock->ops->sendmsg`), and a simple call graph misses those edges. That can produce a false "covered".
+- **Patched test kernel.** The current VM kernel already contains most of these fixes, so "blocks the real attack" often can't be observed. We need an unpatched test kernel.
+- **Spec quality.** The z3 result is only as good as the spec. Getting the spec right (point 4) is the open research problem.
+- **Missing output.** Some CVEs get no shield from the writer. The pipeline records that as a result.
+
+## Layout
+
+- `docs/feasibility.md`: the full feasibility study, prior work, and obligations.
+- `experiments/`: one folder per experiment, each with its own README.
+- `third_party/`: Linux v7.2, Shirudo, and the kernel CVE list. Cloned locally and not committed.

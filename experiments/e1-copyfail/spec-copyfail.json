@@ -1,0 +1,11 @@
+{
+ "cve": "CVE-2026-31431",
+ "hook": "lsm/socket_sendmsg",
+ "args": ["sock", "msg", "size"],
+ "fields": {
+  "family": ["sock", ["socket", "sk", 8], ["sock", "__sk_common.skc_family", 2]],
+  "flags": ["msg", ["msghdr", "msg_flags", 4]]
+ },
+ "attack": "(and (= family #x0026) (distinct (bvand flags #x08000000) #x00000000))",
+ "benign": "(not (and (= family #x0026) (distinct (bvand flags #x08000000) #x00000000)))"
+}

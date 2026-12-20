@@ -1,6 +1,6 @@
 third_party/linux-v7.2/
 third_party/shirudo/
 third_party/linux-clone.log
-experiments/*/build/
+build/
 __pycache__/
 third_party/vulns/

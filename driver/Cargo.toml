@@ -1,0 +1,7 @@
+[package]
+name = "shieldsmith-driver"
+edition = "2024"
+version = "0.1.0"
+
+# Runs on the Mac host; standard library only so nothing is fetched or installed there.
+[dependencies]

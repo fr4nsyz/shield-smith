@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = ["crates/checker", "crates/casetests", "crates/pipeline"]
+exclude = ["driver"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+
+[workspace.dependencies]
+serde_json = "=1.0.154"
+libc = "=0.2.191"

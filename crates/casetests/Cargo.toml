@@ -1,0 +1,8 @@
+[package]
+name = "casetests"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+libc.workspace = true
+serde_json.workspace = true

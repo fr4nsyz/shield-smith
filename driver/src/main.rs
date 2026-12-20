@@ -1,0 +1,141 @@
+//! Host driver: sequences the build VM, the test VM and the writer.
+//!
+//! check <case dir> <shield.bpf.c> <work dir>   run every check on one shield
+//! loop <case dir> [rounds]                     writer + checks until pass or stop
+//!
+//! Env: SHIELDSMITH_BUILD_VM (default shieldsmith-build), SHIELDSMITH_TEST_VM (default shieldsmith).
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
+}
+
+fn vm(var: &str, default: &str) -> String {
+    std::env::var(var).unwrap_or_else(|_| default.to_string())
+}
+
+fn abs(p: &str) -> PathBuf {
+    let p = Path::new(p);
+    if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap().join(p) }
+}
+
+fn shell(vm: &str, args: &[&str]) -> (bool, String) {
+    let o = Command::new("limactl").args(["shell", vm, "--"]).args(args).output().expect("limactl");
+    (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr))
+}
+
+fn bin(name: &str) -> String {
+    repo().join("target/release").join(name).display().to_string()
+}
+
+/// Runs every check; returns the content of work/status.
+fn check(case: &Path, shield: &Path, work: &Path) -> String {
+    let (bvm, tvm) = (vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build"), vm("SHIELDSMITH_TEST_VM", "shieldsmith"));
+    fs::create_dir_all(work).unwrap();
+    let (s, w) = (shield.display().to_string(), work.display().to_string());
+    let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "prepare", &case.display().to_string(), &s, &w]);
+    if !ok {
+        panic!("prepare failed: {out}");
+    }
+    let compiled = fs::read_to_string(work.join("compile.json")).unwrap_or_default().contains("\"ok\":true");
+    let vm_args = fs::read_to_string(work.join("vm-args")).unwrap_or_default();
+    if compiled {
+        let mut args = vec!["sudo".to_string(), bin("shieldsmith-vm"), work.join("shield.o").display().to_string()];
+        let rest: Vec<String> = vm_args.lines().map(String::from).collect();
+        args.extend(if rest.is_empty() { vec!["/bin/true".to_string()] } else { rest });
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (_, out) = shell(&tvm, &a);
+        let line = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or("null");
+        fs::write(work.join("vm.json"), line).unwrap();
+    }
+    let (_, out) = shell(&bvm, &[&bin("shieldsmith"), "report", &case.display().to_string(), &w]);
+    print!("{out}");
+    fs::read_to_string(work.join("status")).unwrap_or_default()
+}
+
+/// First ```c fenced block in the reply.
+fn code_block(reply: &str) -> Option<String> {
+    let start = reply.find("```c\n").or_else(|| reply.find("```C\n"))? + 5;
+    let end = reply[start..].find("\n```")? + start;
+    Some(reply[start..end].to_string() + "\n")
+}
+
+/// A fresh writer session: no tools, no user settings, CLAUDE.md or memory, run from an empty directory.
+fn writer(prompt: &str, scratch: &Path) -> String {
+    fs::create_dir_all(scratch).unwrap();
+    let mut ch = Command::new("claude")
+        .args(["-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--output-format", "text"])
+        .current_dir(scratch)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("claude");
+    ch.stdin.take().unwrap().write_all(prompt.as_bytes()).unwrap();
+    let o = ch.wait_with_output().unwrap();
+    String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
+}
+
+fn run_loop(case: &Path, rounds: usize) {
+    let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
+    let (ok, base) = shell(&bvm, &[&bin("shieldsmith"), "prompt", &case.display().to_string()]);
+    if !ok {
+        panic!("prompt failed: {base}");
+    }
+    let stamp = Command::new("date").arg("+%Y%m%d-%H%M%S").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap();
+    let name = case.file_name().unwrap().to_string_lossy().to_string();
+    let run = repo().join("pipeline/runs").join(&name).join(&stamp);
+    let scratch = std::env::temp_dir().join(format!("shieldsmith-writer-{name}-{stamp}"));
+    let mut prompt = base.clone();
+    let mut last_sig = String::new();
+    let mut verdict = "stopped: round limit";
+    for r in 1..=rounds {
+        let dir = run.join(format!("round-{r}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("prompt.txt"), &prompt).unwrap();
+        eprintln!("[{name}] round {r}: writer");
+        let reply = writer(&prompt, &scratch);
+        fs::write(dir.join("reply.md"), &reply).unwrap();
+        let Some(code) = code_block(&reply) else {
+            verdict = "stopped: writer gave no code";
+            break;
+        };
+        let shield = dir.join("shield.bpf.c");
+        fs::write(&shield, &code).unwrap();
+        eprintln!("[{name}] round {r}: checks");
+        let status = check(case, &shield, &dir);
+        let mut lines = status.lines();
+        let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
+        if res == "pass" {
+            verdict = "pass: no check failed";
+            break;
+        }
+        if sig == last_sig {
+            verdict = "stopped: same failures twice in a row";
+            break;
+        }
+        last_sig = sig;
+        let feedback = fs::read_to_string(dir.join("feedback.txt")).unwrap_or_default();
+        prompt = format!("{base}\n\nYour previous shield:\n```c\n{code}```\n\nIndependent checks ran it on a real kernel and reported:\n\n{feedback}Fix the shield. Reply in the same format.");
+    }
+    fs::write(run.join("verdict.txt"), format!("{verdict}\n")).unwrap();
+    println!("{name}: {verdict}\n{}", run.display());
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    match a.get(1).map(String::as_str) {
+        Some("check") if a.len() == 5 => {
+            check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]));
+        }
+        Some("loop") if a.len() >= 3 => run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4)),
+        _ => {
+            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | loop <case> [rounds]");
+            std::process::exit(2);
+        }
+    }
+}

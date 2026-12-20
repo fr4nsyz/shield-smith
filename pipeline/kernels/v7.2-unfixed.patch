@@ -1,0 +1,42 @@
+Revert the fixes for CVE-2023-0386 (overlayfs copy-up uid/gid mapping check)
+and CVE-2025-39964 (AF_ALG concurrent write guard) on v7.2, so shields can be
+tested against the unfixed behavior. Both are logic checks; reverting them
+does not enable memory corruption by itself. Test VMs only.
+
+diff --color -ru --color=never a/crypto/af_alg.c b/crypto/af_alg.c
+--- a/crypto/af_alg.c	2026-12-20 02:16:58
++++ b/crypto/af_alg.c	2026-12-20 02:17:11
+@@ -943,11 +943,6 @@
+ 	}
+ 
+ 	lock_sock(sk);
+-	if (ctx->write) {
+-		release_sock(sk);
+-		return -EBUSY;
+-	}
+-	ctx->write = true;
+ 
+ 	if (ctx->init && !ctx->more) {
+ 		if (ctx->used) {
+@@ -1061,7 +1056,6 @@
+ 
+ unlock:
+ 	af_alg_data_wakeup(sk);
+-	ctx->write = false;
+ 	release_sock(sk);
+ 
+ 	return copied ?: err;
+diff --color -ru --color=never a/fs/overlayfs/copy_up.c b/fs/overlayfs/copy_up.c
+--- a/fs/overlayfs/copy_up.c	2026-12-20 02:16:58
++++ b/fs/overlayfs/copy_up.c	2026-12-20 02:17:11
+@@ -1149,10 +1149,6 @@
+ 	if (err)
+ 		return err;
+ 
+-	if (!kuid_has_mapping(current_user_ns(), ctx.stat.uid) ||
+-	    !kgid_has_mapping(current_user_ns(), ctx.stat.gid))
+-		return -EOVERFLOW;
+-
+ 	/*
+ 	 * With "fsync=strict", we fsync after final metadata copyup, for
+ 	 * both regular files and directories to get atomic copyup semantics

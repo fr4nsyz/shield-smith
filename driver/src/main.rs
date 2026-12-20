@@ -3,7 +3,7 @@
 //! check <case dir> <shield.bpf.c> <work dir>   run every check on one shield
 //! loop <case dir> [rounds]                     writer + checks until pass or stop
 //!
-//! Env: SHIELDSMITH_BUILD_VM (default shieldsmith-build), SHIELDSMITH_TEST_VM (default shieldsmith).
+//! Env: SHIELDSMITH_BUILD_VM (default shieldsmith-build); SHIELDSMITH_TEST_VM overrides the case's test_vm (default shieldsmith).
 
 use std::fs;
 use std::io::Write;
@@ -34,7 +34,7 @@ fn bin(name: &str) -> String {
 
 /// Runs every check; returns the content of work/status.
 fn check(case: &Path, shield: &Path, work: &Path) -> String {
-    let (bvm, tvm) = (vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build"), vm("SHIELDSMITH_TEST_VM", "shieldsmith"));
+    let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
     fs::create_dir_all(work).unwrap();
     let (s, w) = (shield.display().to_string(), work.display().to_string());
     let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "prepare", &case.display().to_string(), &s, &w]);
@@ -43,6 +43,9 @@ fn check(case: &Path, shield: &Path, work: &Path) -> String {
     }
     let compiled = fs::read_to_string(work.join("compile.json")).unwrap_or_default().contains("\"ok\":true");
     let vm_args = fs::read_to_string(work.join("vm-args")).unwrap_or_default();
+    // Env overrides the case's choice of test VM.
+    let case_vm = fs::read_to_string(work.join("test-vm")).unwrap_or_default().trim().to_string();
+    let tvm = std::env::var("SHIELDSMITH_TEST_VM").ok().or((!case_vm.is_empty()).then_some(case_vm)).unwrap_or_else(|| "shieldsmith".into());
     if compiled {
         let mut args = vec!["sudo".to_string(), bin("shieldsmith-vm"), work.join("shield.o").display().to_string()];
         let rest: Vec<String> = vm_args.lines().map(String::from).collect();

@@ -6,6 +6,7 @@
   "msg",
   "size"
  ],
+ "nonnull": ["sock", "msg"],
  "fields": {
   "family": [
    "sock",

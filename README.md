@@ -63,14 +63,17 @@ flowchart LR
 
 | Piece | Answers | Status | Where |
 |---|---|---|---|
-| Writer | Produce a shield from the CVE | Single-shot prompt only, no loop | [PROMPT.md](experiments/shieldgen-independent/PROMPT.md) |
-| Compile + verifier | Does it load? (5) | Manual scripts | [load-all.sh](experiments/shieldgen-independent/load-all.sh) |
-| Behavior tests | Blocks the trigger, allows normal use, on real syscalls (1, 2) | Hand-written per CVE | `run-vm.sh` and `replay.py` per CVE |
-| z3 logic check | For every input: attack denied, normal allowed (1, 2) | Works for a subset of BPF | [symexec.py](experiments/e1-copyfail/symexec.py) |
+| Writer | Produce a shield from the CVE | Fresh session each round, no tools, no user settings | [driver](driver/src/main.rs) |
+| Compile + verifier | Does it load? (5) | Automated: clang in the build VM, bpftool load in a test VM | [pipeline crate](crates/pipeline) |
+| Behavior tests | Blocks the trigger, allows normal use, on real syscalls (1, 2) | Rust, hand-written per CVE; run with and without the shield | [casetests](crates/casetests) |
+| Unpatched test kernels | Can "blocks the attack" be observed at all? | Ubuntu 6.8.0-31 VM; v7.2 built with chosen fixes reverted | [pipeline/kernels](pipeline/kernels) |
+| z3 logic check | For every input: attack denied, normal allowed (1, 2) | Rust port; probe reads, map lookups, common helpers | [checker](crates/checker) |
 | Spec | What counts as attack and normal (4) | Hand-written JSON per CVE | `spec*.json` |
-| Coverage check | Can the attack reach the bug without the hook? (3) | Manual source tracing | [e2-coverage](experiments/e2-coverage) |
-| Feedback loop | Retry with the failures until it passes | Not built | |
-| Report | How far to trust the shield | Not built | |
+| Coverage check | Can the attack reach the bug without the hook? (3) | Manual source tracing; known bypasses recorded per case and turned into behavior tests where possible | [cases](pipeline/cases) |
+| Feedback loop | Retry with the failures until it passes | Built: up to N rounds, stops on pass, repeated failure, or no code | [driver](driver/src/main.rs) |
+| Report | How far to trust the shield | Per check: passed, failed, unchecked, not observable | `summary.txt` per round |
+
+Results of the first loop run: [pipeline/README.md](pipeline/README.md).
 
 The report gives one line per check, not a single score. A single score would hide checks that never ran.
 
@@ -84,5 +87,8 @@ The report gives one line per check, not a single score. A single score would hi
 ## Layout
 
 - `docs/feasibility.md`: the full feasibility study, prior work, and obligations.
-- `experiments/`: one folder per experiment, each with its own README.
+- `crates/`: Rust workspace, built in the build VM: `checker` (z3), `casetests` (behavior tests), `pipeline` (build-VM and test-VM halves).
+- `driver/`: the host driver, standard library only.
+- `pipeline/`: cases, kernel patches, and loop runs.
+- `experiments/`: one folder per earlier experiment, each with its own README. The Python in them is the record of those experiments; the pipeline doesn't use it.
 - `third_party/`: Linux v7.2, Shirudo, and the kernel CVE list. Cloned locally and not committed.

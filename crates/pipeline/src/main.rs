@@ -59,6 +59,7 @@ fn prepare(case_dir: &Path, shield: &Path, work: &Path) {
         vm_args.extend(case["modules"].as_array().into_iter().flatten().filter_map(|m| m.as_str().map(String::from)));
     }
     write(&work.join("vm-args"), &vm_args.join("\n"));
+    write(&work.join("test-vm"), case["test_vm"].as_str().unwrap_or(""));
 
     let src = fs::read_to_string(shield).unwrap_or_default();
     let z3 = match case["spec"].as_str() {

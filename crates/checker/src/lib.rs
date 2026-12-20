@@ -1,6 +1,7 @@
 //! Check a BPF-LSM shield against an attack/benign spec with z3.
 //!
-//! Scope: verifier-bounded, single-function programs; helpers 4/113 only.
+//! Scope: verifier-bounded, single-function programs; probe-read helpers 4/113,
+//! map lookups (contents unknown) and a few helpers with unknown return values.
 //! Kernel memory is one symbolic byte array shared by program and spec, so
 //! both refer to the same kernel values.
 
@@ -53,6 +54,8 @@ enum Reg {
     Ctx(i64),
     Fp(i64),
     S(Val),
+    /// Pointer from bpf_map_lookup_elem; non-NULL iff the Bool `found` holds. Contents unknown.
+    MapVal(String),
 }
 
 #[derive(Clone, Debug)]
@@ -328,6 +331,9 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                             let no = if code == 0x00 { o + k } else { o - k };
                             st.regs.insert(d, if matches!(dst, Reg::Ctx(_)) { Reg::Ctx(no) } else { Reg::Fp(no) });
                         }
+                        // Offset into a map value: still a map value with unknown contents.
+                        Reg::MapVal(_) if w == 64 && matches!(code, 0x00 | 0x10) => {}
+                        Reg::MapVal(_) => return Err(format!("map value pointer arithmetic at {pc}")),
                         Reg::S(a) => {
                             let b = match src {
                                 Reg::S(b) => b,
@@ -347,10 +353,11 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                 let v = match base {
                     Reg::Ctx(o) => {
                         let o = o + ins.off as i64;
-                        if n != 8 || o % 8 != 0 || o < 0 || (o / 8) as usize >= args.len() {
+                        if n != 8 || o % 8 != 0 || o < 0 || (o / 8) as usize > args.len() {
                             return Err(format!("ctx load at {pc}"));
                         }
-                        Val::T(args[(o / 8) as usize].clone())
+                        // The slot after the hook's args is the previous BPF-LSM return value: 0 with one shield attached.
+                        if (o / 8) as usize == args.len() { Val::C(0) } else { Val::T(args[(o / 8) as usize].clone()) }
                     }
                     Reg::Fp(o) => {
                         let o = o + ins.off as i64;
@@ -359,6 +366,10 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                             bs.push(st.stack.get(&(o + i)).cloned().ok_or(format!("uninitialized stack read at {pc}"))?);
                         }
                         let t = if n == 1 { bs[0].clone() } else { format!("(concat {})", bs.into_iter().rev().collect::<Vec<_>>().join(" ")) };
+                        Val::T(if n == 8 { t } else { zext(&t, 8 * n as u32) })
+                    }
+                    Reg::MapVal(_) => {
+                        let t = sym.fresh("mapval", &format!("(_ BitVec {})", 8 * n));
                         Val::T(if n == 8 { t } else { zext(&t, 8 * n as u32) })
                     }
                     Reg::S(b) => {
@@ -376,6 +387,15 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                 continue;
             }
 
+            // Writes into a map value (plain or atomic) do not affect this run's verdict.
+            if (cls == 2 || cls == 3) && matches!(op & 0xE0, 0x60 | 0xC0) && matches!(st.regs.get(&d), Some(Reg::MapVal(_))) {
+                if op & 0xE0 == 0xC0 && ins.imm & 1 != 0 {
+                    let r = if ins.imm == 0xf1 { 0 } else { s };
+                    st.regs.insert(r, Reg::S(Val::T(sym.fresh("fetched", "(_ BitVec 64)"))));
+                }
+                pc += 1;
+                continue;
+            }
             if (cls == 2 || cls == 3) && (op & 0xE0) == 0x60 {
                 let n = size_of(op);
                 let o = match st.regs.get(&d) {
@@ -417,9 +437,23 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                     continue;
                 }
                 let w = if cls == 5 { 64 } else { 32 };
+                let tgt = (pc as i64 + 1 + ins.off as i64) as usize;
+                if let Some(Reg::MapVal(found)) = st.regs.get(&d).cloned() {
+                    // NULL check on a lookup result.
+                    let c = match (code, use_reg, ins.imm) {
+                        (0x10, false, 0) => format!("(not {found})"),
+                        (0x50, false, 0) => found.clone(),
+                        _ => return Err(format!("map value pointer compare at {pc}")),
+                    };
+                    let mut other = st.clone();
+                    other.pc_conds.push(format!("(not {c})"));
+                    work.push((pc + 1, other));
+                    st.pc_conds.push(c);
+                    pc = tgt;
+                    continue;
+                }
                 let a = scalar(st.regs.get(&d), "compare operand", pc)?;
                 let b = if use_reg { scalar(st.regs.get(&s), "compare operand", pc)? } else { Val::C(ins.imm as i64 as u64) };
-                let tgt = (pc as i64 + 1 + ins.off as i64) as usize;
                 match cmp_sym(code, &a, &b, w)? {
                     Cmp::Known(true) => pc = tgt,
                     Cmp::Known(false) => pc += 1,
@@ -439,7 +473,26 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
     Ok(done)
 }
 
+/// Helpers whose return value is modeled as an unknown scalar: map update/delete,
+/// ktime, trace_printk, pid_tgid, uid_gid, current_task, current_task_btf.
+const OPAQUE_HELPERS: [i32; 8] = [2, 3, 5, 6, 14, 15, 35, 158];
+
 fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
+    if hid == 1 {
+        let found = sym.fresh("found", "Bool");
+        st.regs.insert(0, Reg::MapVal(found));
+        for r in 1..6 {
+            st.regs.remove(&r);
+        }
+        return Ok(());
+    }
+    if OPAQUE_HELPERS.contains(&hid) {
+        st.regs.insert(0, Reg::S(Val::T(sym.fresh("ret", "(_ BitVec 64)"))));
+        for r in 1..6 {
+            st.regs.remove(&r);
+        }
+        return Ok(());
+    }
     if hid != 4 && hid != 113 {
         return Err(format!("helper {hid} at {pc}"));
     }
@@ -522,10 +575,19 @@ fn build_spec(spec: &Json, args: &[String], inc: &str) -> R<Spec> {
                 return Err("intermediate hop must be a pointer".into());
             }
             v = Val::T(kload(&Val::T(addr), n));
+            // Pointers the spec follows (e.g. sock->sk) are assumed valid, so non-NULL.
+            if i + 1 < hops.len() {
+                out.defs.push(format!("(assert (distinct {} {}))", v.smt(64), lit(0, 64)));
+            }
         }
         let width = 8 * hops.last().ok_or("empty field chain")?[2].as_u64().unwrap();
         out.defs.push(format!("(define-fun {name} () (_ BitVec {width}) {})", v.smt(64)));
         out.fields.push(name.clone());
+    }
+    // Hook arguments the kernel never passes as NULL.
+    for n in spec["nonnull"].as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+        let ai = arg_names.iter().position(|a| *a == n).ok_or(format!("nonnull: unknown arg {n}"))?;
+        out.defs.push(format!("(assert (distinct {} {}))", args[ai], lit(0, 64)));
     }
     out.defs.push(format!("(define-fun attack () Bool {})", spec["attack"].as_str().ok_or("spec.attack")?));
     out.defs.push(format!("(define-fun benign () Bool {})", spec["benign"].as_str().ok_or("spec.benign")?));

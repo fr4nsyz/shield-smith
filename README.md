@@ -113,9 +113,18 @@ The one assumption this rests on is that `BPF_NOEXIST` is atomic, which the kern
 - **Checker model.** One program invocation at a time, over a single merged map. Merging all maps is sound for a for-all proof (it only adds reachable states), but imprecise. Concurrency is reasoned about only through the lock pattern, not by interleaving arbitrary shield code. Stateful shields outside the lock pattern are not yet covered formally.
 - **Missing output.** Some CVEs get no shield from the writer. The pipeline records that as a result.
 
+## Reproduce the proofs
+
+```
+./scripts/prove.sh
+```
+
+Builds the checker and runs it on the four shields in this tree (two stateless filters, two lock-pattern race shields), printing every z3 obligation. Needs `clang`, `llvm-objcopy` and `z3` on `PATH` (it also looks in the usual LLVM install dirs). The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
+
 ## Layout
 
 - `docs/feasibility.md`: the full feasibility study, prior work, and obligations.
+- `scripts/prove.sh`: reproduce every shield's z3 result.
 - `crates/`: Rust workspace, built in the build VM: `checker` (z3), `casetests` (behavior tests), `pipeline` (build-VM and test-VM halves).
 - `driver/`: the host driver, standard library only.
 - `pipeline/`: cases, kernel patches, and loop runs.

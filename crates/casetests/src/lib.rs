@@ -3,13 +3,18 @@
 
 use std::io::Error;
 
+// Linux errno value; the libc crate omits it off Linux, where these tests only
+// build (they run in the Linux test VM), so name it so the workspace compiles
+// on a macOS or BSD developer host too.
+const ENOKEY: i32 = 126;
+
 pub fn errname(e: i32) -> String {
     let n = match e {
         libc::EPERM => "EPERM",
         libc::EACCES => "EACCES",
         libc::EBUSY => "EBUSY",
         libc::EINVAL => "EINVAL",
-        libc::ENOKEY => "ENOKEY",
+        ENOKEY => "ENOKEY",
         libc::EOVERFLOW => "EOVERFLOW",
         libc::EAGAIN => "EAGAIN",
         libc::ENOENT => "ENOENT",

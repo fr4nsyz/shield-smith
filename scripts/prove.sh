@@ -19,8 +19,9 @@ for t in clang llvm-objcopy z3; do
 done
 
 echo "building checker..."
-cargo build --release -q -p checker --bin shieldsmith-z3
+cargo build --release -q -p checker
 z3bin="target/release/shieldsmith-z3"
+seccompbin="target/release/shieldsmith-seccomp"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -56,6 +57,26 @@ for r in d["results"]:
 sys.exit(1 if bad else 0)
 PY
 done
+# Seccomp (classic BPF) filters: a different mechanism, same question.
+for spec in pipeline/cases/*/seccomp.json; do
+    [ -e "$spec" ] || continue
+    echo
+    echo "=== $(basename "$(dirname "$spec")") seccomp filter ==="
+    "$seccompbin" "$spec" > "$work/out.json" 2>"$work/err" || {
+        echo "  checker error: $(cat "$work/err")"; rc=1; continue; }
+    python3 - "$work/out.json" <<'PY' || rc=1
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(f"  paths={d['paths']}")
+bad = 0
+for r in d["results"]:
+    ok = r["status"] in ("proved", "ok")
+    bad += 0 if ok else 1
+    print(f"    [{'ok ' if ok else 'BAD'}] {r['obligation']:28} {r['status']}")
+sys.exit(1 if bad else 0)
+PY
+done
+
 echo
 [ "$rc" = 0 ] && echo "ALL PROOFS REPRODUCED" || echo "SOME OBLIGATIONS DID NOT HOLD"
 exit "$rc"

@@ -8,6 +8,8 @@
 //! Kernel memory is one symbolic byte array shared by program and spec, so
 //! both refer to the same kernel values.
 
+pub mod seccomp;
+
 use serde_json::{Value as Json, json};
 use std::collections::HashMap;
 use std::io::Write;
@@ -745,7 +747,7 @@ fn build_spec(spec: &Json, args: &[String], inc: &str) -> R<Spec> {
 const DENY: &str = "(and (bvslt ret (_ bv0 32)) (bvsge ret (bvneg (_ bv4095 32))))";
 const ALLOW: &str = "(= ret (_ bv0 32))";
 
-fn z3(script: &str) -> R<String> {
+pub(crate) fn z3(script: &str) -> R<String> {
     let mut ch = Command::new("z3").args(["-in", "-T:60"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("z3: {e}"))?;
     ch.stdin.take().unwrap().write_all(script.as_bytes()).map_err(|e| e.to_string())?;
     let o = ch.wait_with_output().map_err(|e| e.to_string())?;

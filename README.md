@@ -48,12 +48,14 @@ Shirudo delivers a mitigation (a signed "upatch") in three forms:
 
 **The long-term goal is to generate and verify mitigations across all three.** That is the full scope shield-smith aims at, because it is the full scope of what Shirudo ships.
 
-**What is implemented today is the BPF-program form only.** shield-smith generates and checks BPF shields; it does not yet generate Livepatches or userspace patches. Within the BPF form, two jobs come out of the same pipeline:
+**What is implemented today is the BPF-program form**, plus one mechanism outside Shirudo's upatch set (see below). shield-smith generates and checks BPF-LSM shields; it does not yet generate Livepatches or userspace patches. Within the BPF form, two jobs come out of the same pipeline:
 
 - **Preventers.** For a bug an attacker reaches through a syscall or LSM hook (a race or a logic or permission flaw), the shield refuses the trigger. This is where the full set of checks applies: it blocks the attack, and the z3 and coverage checks argue that the block holds.
 - **Detectors.** For memory corruption with no hook in front of it, a BPF program can watch the vulnerable path but not safely block it. There "verification" means the coverage check: does the program observe every route to the bug. The real fix for these is a Livepatch, which is future scope.
 
 Shirudo's own kernel-CVE examples show the same split: a block for the syscall-reachable AF_ALG bug, and detectors for the e1000, netem and RPL corruption bugs.
+
+**The verification is not tied to Shirudo or to eBPF.** It asks the same question of any mitigation that classifies and refuses: does it deny every attack input and allow every normal one. As the first step beyond BPF-LSM, the checker also verifies **seccomp** classic-BPF filters: given the `struct sock_filter[]` and the attack/benign predicates over the syscall number and arguments, it symbolically executes every path and proves the obligations with z3. The worked case is CVE-2021-3493 (unprivileged-userns OverlayFS privilege escalation), mitigated by a filter that blocks creating a new user namespace; the checker proves the filter denies `clone`/`unshare` with `CLONE_NEWUSER` and blocks `clone3` outright (its flags sit behind a pointer seccomp cannot read). See [docs/mechanisms.md](docs/mechanisms.md) for the mechanism roadmap and which guarantee each one carries.
 
 ## How we solve it
 
@@ -124,6 +126,7 @@ Builds the checker and runs it on the four shields in this tree (two stateless f
 ## Layout
 
 - `docs/feasibility.md`: the full feasibility study, prior work, and obligations.
+- `docs/mechanisms.md`: the mechanisms (BPF-LSM, seccomp, and the roadmap) and the guarantee each carries.
 - `scripts/prove.sh`: reproduce every shield's z3 result.
 - `crates/`: Rust workspace, built in the build VM: `checker` (z3), `casetests` (behavior tests), `pipeline` (build-VM and test-VM halves).
 - `driver/`: the host driver, standard library only.

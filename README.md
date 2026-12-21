@@ -2,6 +2,15 @@
 
 Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check it independently of whoever wrote it, and report how far it can be trusted.
 
+## Demo
+
+https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4
+
+<!-- Fallback for viewers that do not inline-play the link above: -->
+<a href="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4"><img src="docs/demo/poster.png" alt="shield-smith demo: independent verification of kernel-CVE mitigation shields" width="640"></a>
+
+A 3-minute silent walkthrough: the problem, the z3 checker, the lock pattern, seccomp beyond eBPF, and `./scripts/prove.sh` reproducing every obligation live.
+
 ## The problem
 
 A kernel CVE can sit unpatched for weeks while a fixed kernel is built, tested and rolled out. A shield closes that window: a small BPF program attached to a kernel security hook that refuses the exploit's trigger. A delivery tool can sign, distribute and attest a shield, but that establishes provenance, not correctness. Nothing checks that a shield actually works.

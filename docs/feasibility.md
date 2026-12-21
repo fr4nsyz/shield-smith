@@ -44,7 +44,7 @@ Simplest baseline (required before building anything complex): what Shirudo does
 - Proofs: CBMC proves bounded properties of shirudo's C; Lean 4 proves properties of models of its algorithms, and "No run checks a Lean 4 model against the C it follows by review" [V]. The docs also say "Language models helped derive the formal specifications. They have not yet been validated, unless otherwise noted" [V].
 - Worked example: CVE-2026-31431 ("Copy Fail", AF_ALG). The shield is `SEC("lsm/socket_sendmsg")` and returns -EACCES when the socket family is AF_ALG (38) and `msg_flags` has MSG_SPLICE_PAGES (0x8000000). It is validated by reproducer scripts printing SAFE/BLOCKED before and after load. The docs state the splice is not seen on kernels 4.14 to 6.4 [V]. https://docs.shirudo.dev/upatches/learn/block-tutorial.html
 - The Register says Shirudo is a rewrite of Tetragon and that the vendors envision humans checking every shield [S]. https://www.theregister.com/security/2026/11/24/cisco-and-openai-pitch-ebpf-kernel-plugins-as-the-way-to-tame-the-patchpocalypse/5311795
-- Reuse: integration target. Shirudo signs the exact bytes this project should analyze, so evidence can be bound to the signed payload digest [I].
+- A signed-delivery tool signs the exact bytes a verifier like this one analyzes, so evidence could be bound to the signed payload digest [I].
 
 ### 2.2 Linux eBPF verifier
 - It proves safety of the loaded program: bounded execution, memory safety of accesses, type safety of helper arguments, and no kernel pointer leaks to unprivileged users. It does not check what the program decides. Documentation: https://docs.kernel.org/bpf/verifier.html [U].

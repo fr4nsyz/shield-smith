@@ -9,7 +9,7 @@ https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4
 <!-- Fallback for viewers that do not inline-play the link above: -->
 <a href="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4"><img src="docs/demo/poster.png" alt="shield-smith demo: independent verification of kernel-CVE mitigation shields" width="640"></a>
 
-A 3-minute silent walkthrough: the problem, the z3 checker, the lock pattern, seccomp beyond eBPF, and `./scripts/prove.sh` reproducing every obligation live.
+A silent walkthrough: the problem, the z3 checker, the lock pattern, seccomp beyond eBPF, `./scripts/prove.sh` reproducing every obligation live, and the shield blocking the exploit on a live cluster node.
 
 ## The problem
 

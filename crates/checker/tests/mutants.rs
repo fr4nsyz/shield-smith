@@ -65,3 +65,68 @@ fn copy_fail_mutants() {
     }
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+/// Regression: the two stateful lock shields prove, and seeded breakages fail.
+/// Guards the concrete-map model and the claim-path-restricted attack_denied.
+#[test]
+fn lock_shields() {
+    let root = repo();
+    let inc = root.join("third_party/shirudo/upatches/kernel-cve");
+    let libbpf = root.join("third_party/shirudo/vendor/libbpf");
+    let out = std::env::temp_dir().join("shieldsmith-lock");
+    std::fs::create_dir_all(&out).unwrap();
+
+    let obl = |rep: &serde_json::Value, assume: &str, name: &str| -> String {
+        rep["results"].as_array().unwrap().iter()
+            .find(|r| r["assume"] == assume && r["obligation"] == name)
+            .map(|r| r["status"].as_str().unwrap().to_string())
+            .unwrap_or_else(|| format!("MISSING {name}"))
+    };
+
+    // (name, shield source, spec, source edits, expected attack_denied verdict)
+    let afalg = "experiments/shieldgen-independent/cve-2025-39964-afalg-concurrent/shield.bpf.c";
+    let afalg_spec = "pipeline/cases/cve-2025-39964/spec.json";
+    let reuse = "experiments/shieldgen-independent/cve-2026-52910-reuseport/shield-compile-repaired.bpf.c";
+    let reuse_spec = "pipeline/cases/cve-2026-52910/spec.json";
+    let cases: Vec<(&str, &str, &str, Vec<(&str, &str)>, &str)> = vec![
+        ("afalg", afalg, afalg_spec, vec![], "proved"),
+        ("afalg_never_deny", afalg, afalg_spec, vec![("return -EBUSY;", "return 0;")], "refuted"),
+        ("afalg_no_claim", afalg, afalg_spec, vec![("&skey, &tid, BPF_NOEXIST", "&skey, &tid, BPF_ANY")], "FAILED"),
+        ("reuse", reuse, reuse_spec, vec![], "proved"),
+        ("reuse_never_deny", reuse, reuse_spec, vec![("ret = -EPERM;", "ret = 0;")], "refuted"),
+    ];
+
+    let mut bad = vec![];
+    for (name, src, spec_path, edits, want_ad) in cases {
+        let mut s = std::fs::read_to_string(root.join(src)).unwrap();
+        for (o, n) in &edits {
+            assert!(s.matches(o).count() >= 1, "{name}: edit target {o:?} missing");
+            s = s.replacen(o, n, 1);
+        }
+        let c = out.join(format!("{name}.bpf.c"));
+        let o = out.join(format!("{name}.o"));
+        std::fs::write(&c, s).unwrap();
+        let st = Command::new("clang")
+            .args(["-O2", "-g", "-w", "-target", "bpf", "-D__TARGET_ARCH_x86", "-I"])
+            .arg(&inc).arg("-I").arg(&libbpf)
+            .arg("-c").arg(&c).arg("-o").arg(&o)
+            .status().unwrap();
+        assert!(st.success(), "{name}: compile");
+        let spec: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join(spec_path)).unwrap()).unwrap();
+        let rep = checker::verify(o.to_str().unwrap(), &spec, inc.to_str().unwrap()).unwrap();
+        let ad = obl(&rep, "spec_fields_readable", "attack_denied");
+        if ad != want_ad {
+            bad.push(format!("{name}: attack_denied {ad}, want {want_ad}"));
+        }
+        // The lock pattern invariant must prove whenever the shield claims.
+        if edits.is_empty() {
+            for p in ["pattern_lock_mutual_exclusion", "pattern_lock_no_deadlock_on_free_slot", "pattern_lock_held_by_other_denied"] {
+                let s = obl(&rep, "noexist_atomic", p);
+                if s != "proved" {
+                    bad.push(format!("{name}: {p} {s}, want proved"));
+                }
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{bad:#?}");
+}

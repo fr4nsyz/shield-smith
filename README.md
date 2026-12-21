@@ -84,7 +84,7 @@ flowchart LR
 | Compile + verifier | Does it load? (5) | Automated: clang in the build VM, bpftool load in a test VM | [pipeline crate](crates/pipeline) |
 | Behavior tests | Blocks the trigger, allows normal use, on real syscalls (1, 2) | Rust, hand-written per CVE; run with and without the shield | [casetests](crates/casetests) |
 | Unpatched test kernels | Can "blocks the attack" be observed at all? | Ubuntu 6.8.0-31 VM; v7.2 built with chosen fixes reverted | [pipeline/kernels](pipeline/kernels) |
-| z3 logic check | For every input: attack denied, normal allowed (1, 2) | Rust port; probe reads, map lookups, common helpers | [checker](crates/checker) |
+| z3 logic check | For every input: attack denied, normal allowed (1, 2) | Rust; probe reads, common helpers; models map state concretely and proves the lock pattern for stateful shields | [checker](crates/checker) |
 | Spec | What counts as attack and normal (4) | Hand-written JSON per CVE | `spec*.json` |
 | Coverage check | Can the attack reach the bug without the hook? (3) | Manual source tracing; known bypasses recorded per case and turned into behavior tests where possible | [cases](pipeline/cases) |
 | Feedback loop | Retry with the failures until it passes | Built: up to N rounds, stops on pass, repeated failure, or no code | [driver](driver/src/main.rs) |
@@ -94,11 +94,23 @@ Results of the first loop run: [pipeline/README.md](pipeline/README.md).
 
 The report gives one line per check, not a single score. A single score would hide checks that never ran.
 
+### Stateful shields: the lock pattern
+
+Some bugs are races. The shield for one (CVE-2025-39964, concurrent AF_ALG writes; CVE-2026-52910, the reuseport check/attach race) guards a per-object slot with an atomic `BPF_NOEXIST` map update: the first caller claims the slot, a second caller is refused. The z3 check verifies these in two parts, both machine-checked:
+
+- **Per invocation.** The checker models the map concretely (two z3 arrays: which keys are set, and their values). On the paths that take the atomic claim, it proves that a slot already held by another thread is denied, and that a free slot or the owner itself is allowed. Restricting to the claim paths is what makes this a property of the shield's locking logic rather than of its socket classifier, which is a separate (coverage and behavior) concern.
+- **Across threads.** The lock pattern itself is proved once, independent of any shield: two distinct threads contending on one key, under every interleaving, with the atomic `BPF_NOEXIST` update the kernel provides. It proves mutual exclusion (the two never both enter), no deadlock on a free slot, and that a held slot denies the claimant.
+
+The link between the two is structural: the per-invocation proof only runs over paths that perform a `BPF_NOEXIST` claim, so a shield that does not implement the pattern fails rather than passing vacuously. Seeded breakages (a deny turned into an allow, `BPF_NOEXIST` weakened to `BPF_ANY`) are caught; see [the lock regression test](crates/checker/tests/mutants.rs).
+
+The one assumption this rests on is that `BPF_NOEXIST` is atomic, which the kernel guarantees for hash-map updates (a bucket lock). What sockets the shield chooses to guard (its `skcipher`/`aead` classifier) is not proved here; that is spec adequacy (point 4), checked by behavior and coverage.
+
 ### Known limits
 
 - **Indirect calls.** The kernel calls many functions through pointers (`sock->ops->sendmsg`), and a simple call graph misses those edges. That can produce a false "covered".
 - **Patched test kernel.** The current VM kernel already contains most of these fixes, so "blocks the real attack" often can't be observed. We need an unpatched test kernel.
 - **Spec quality.** The z3 result is only as good as the spec. Getting the spec right (point 4) is the open research problem.
+- **Checker model.** One program invocation at a time, over a single merged map. Merging all maps is sound for a for-all proof (it only adds reachable states), but imprecise. Concurrency is reasoned about only through the lock pattern, not by interleaving arbitrary shield code. Stateful shields outside the lock pattern are not yet covered formally.
 - **Missing output.** Some CVEs get no shield from the writer. The pipeline records that as a result.
 
 ## Layout

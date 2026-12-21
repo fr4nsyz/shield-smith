@@ -1,8 +1,10 @@
 //! Check a BPF-LSM shield against an attack/benign spec with z3.
 //!
 //! Scope: verifier-bounded, single-function programs; probe-read helpers
-//! 4/113/115, map lookups (contents unknown) and a few helpers with unknown
-//! return values.
+//! 4/113/115, and a few helpers with unknown return values. Maps are modeled
+//! concretely as z3 arrays (all maps merged into one, which is sound for a
+//! for-all proof), so lookup/update/delete reason about real map state; a
+//! spec may state a precondition over it and over the current thread id.
 //! Kernel memory is one symbolic byte array shared by program and spec, so
 //! both refer to the same kernel values.
 
@@ -55,8 +57,10 @@ enum Reg {
     Ctx(i64),
     Fp(i64),
     S(Val),
-    /// Pointer from bpf_map_lookup_elem; non-NULL iff the Bool `found` holds. Contents unknown.
-    MapVal(String),
+    /// Pointer from bpf_map_lookup_elem for key `key`, at byte `off` into the
+    /// value; non-NULL iff `found`. A load at offset 0 reads the concrete
+    /// 8-byte value; any other offset is treated as unknown.
+    MapVal { found: String, key: String, off: i64 },
 }
 
 #[derive(Clone, Debug)]
@@ -73,6 +77,7 @@ pub struct Insn {
 struct Sym {
     decls: Vec<String>,
     n: usize,
+    tid: Option<String>,
 }
 
 impl Sym {
@@ -82,10 +87,23 @@ impl Sym {
         self.decls.push(format!("(declare-const {name} {sort})"));
         name
     }
+
+    /// Current thread id, stable within one invocation and readable by the spec.
+    fn self_tid(&mut self) -> String {
+        if let Some(t) = &self.tid {
+            return t.clone();
+        }
+        self.decls.push("(declare-const self_tid (_ BitVec 64))".into());
+        self.tid = Some("self_tid".into());
+        "self_tid".into()
+    }
 }
 
 pub fn load_prog(obj: &str, section: &str) -> R<Vec<Option<Insn>>> {
-    let out = std::env::temp_dir().join(format!("shieldsmith-{}-{}.bin", std::process::id(), section.replace('/', "_")));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let uniq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let out = std::env::temp_dir().join(format!("shieldsmith-{}-{}-{}.bin", std::process::id(), uniq, section.replace('/', "_")));
     let st = Command::new("llvm-objcopy")
         .args(["-O", "binary", &format!("--only-section={section}"), obj])
         .arg(&out)
@@ -238,6 +256,23 @@ struct State {
     pc_conds: Vec<String>,
     trace: Vec<usize>,
     reads: Vec<Read>,
+    /// One merged concrete map, as two array terms over 64-bit keys:
+    /// `present` (is the key set) and `value` (its 8-byte value). All maps
+    /// are merged into one, which is sound for a for-all obligation: it only
+    /// adds reachable states, so it can never make a false proof.
+    present: String,
+    value: String,
+    /// This path executed at least one atomic BPF_NOEXIST claim.
+    claimed: bool,
+}
+
+/// Read `n` stack bytes at `o` as an (8n)-bit term, or None if any is unset.
+fn stack_term(stack: &HashMap<i64, String>, o: i64, n: usize) -> Option<String> {
+    let mut bs = Vec::new();
+    for i in 0..n as i64 {
+        bs.push(stack.get(&(o + i))?.clone());
+    }
+    Some(if n == 1 { bs[0].clone() } else { format!("(concat {})", bs.into_iter().rev().collect::<Vec<_>>().join(" ")) })
 }
 
 pub struct Path {
@@ -245,6 +280,7 @@ pub struct Path {
     r0: String,
     trace: Vec<usize>,
     reads: Vec<Read>,
+    claimed: bool,
 }
 
 fn size_of(op: u8) -> usize {
@@ -265,12 +301,20 @@ fn scalar(r: Option<&Reg>, what: &str, pc: usize) -> R<Val> {
 
 fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
     let mut done = Vec::new();
+    // Initial (pre-invocation) map state. Fixed names so the spec can state a
+    // precondition over it, e.g. "this socket's slot is already held".
+    sym.decls.push("(declare-const map_present (Array (_ BitVec 64) Bool))".into());
+    sym.decls.push("(declare-const map_value (Array (_ BitVec 64) (_ BitVec 64)))".into());
+    sym.self_tid(); // always declared, so a spec may refer to it even if the program never reads pid_tgid
     let init = State {
         regs: HashMap::from([(1, Reg::Ctx(0)), (10, Reg::Fp(0))]),
         stack: HashMap::new(),
         pc_conds: vec![],
         trace: vec![],
         reads: vec![],
+        present: "map_present".into(),
+        value: "map_value".into(),
+        claimed: false,
     };
     let mut work = vec![(0usize, init)];
     let mut steps = 0;
@@ -332,9 +376,16 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                             let no = if code == 0x00 { o + k } else { o - k };
                             st.regs.insert(d, if matches!(dst, Reg::Ctx(_)) { Reg::Ctx(no) } else { Reg::Fp(no) });
                         }
-                        // Offset into a map value: still a map value with unknown contents.
-                        Reg::MapVal(_) if w == 64 && matches!(code, 0x00 | 0x10) => {}
-                        Reg::MapVal(_) => return Err(format!("map value pointer arithmetic at {pc}")),
+                        // Offset into a map value: track the byte offset.
+                        Reg::MapVal { found, key, off } if w == 64 && matches!(code, 0x00 | 0x10) => {
+                            let k = match &src {
+                                Reg::S(Val::C(c)) => signed(*c, 64),
+                                _ => return Err(format!("non-constant map value offset at {pc}")),
+                            };
+                            let no = if code == 0x00 { off + k } else { off - k };
+                            st.regs.insert(d, Reg::MapVal { found, key, off: no });
+                        }
+                        Reg::MapVal { .. } => return Err(format!("map value pointer arithmetic at {pc}")),
                         Reg::S(a) => {
                             let b = match src {
                                 Reg::S(b) => b,
@@ -369,9 +420,13 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                         let t = if n == 1 { bs[0].clone() } else { format!("(concat {})", bs.into_iter().rev().collect::<Vec<_>>().join(" ")) };
                         Val::T(if n == 8 { t } else { zext(&t, 8 * n as u32) })
                     }
-                    Reg::MapVal(_) => {
-                        let t = sym.fresh("mapval", &format!("(_ BitVec {})", 8 * n));
-                        Val::T(if n == 8 { t } else { zext(&t, 8 * n as u32) })
+                    Reg::MapVal { key, off, .. } => {
+                        if n == 8 && off == 0 {
+                            Val::T(format!("(select {} {key})", st.value))
+                        } else {
+                            let t = sym.fresh("mapval", &format!("(_ BitVec {})", 8 * n));
+                            Val::T(if n == 8 { t } else { zext(&t, 8 * n as u32) })
+                        }
                     }
                     Reg::S(b) => {
                         // BTF pointer deref: faults read as 0, like probe-mem loads.
@@ -388,14 +443,19 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                 continue;
             }
 
-            // Writes into a map value (plain or atomic) do not affect this run's verdict.
-            if (cls == 2 || cls == 3) && matches!(op & 0xE0, 0x60 | 0xC0) && matches!(st.regs.get(&d), Some(Reg::MapVal(_))) {
-                if op & 0xE0 == 0xC0 && ins.imm & 1 != 0 {
-                    let r = if ins.imm == 0xf1 { 0 } else { s };
-                    st.regs.insert(r, Reg::S(Val::T(sym.fresh("fetched", "(_ BitVec 64)"))));
+            // Writes into a map value (plain or atomic). We do not track which
+            // byte is written, so the value at that key becomes unknown.
+            if (cls == 2 || cls == 3) && matches!(op & 0xE0, 0x60 | 0xC0) {
+                if let Some(Reg::MapVal { key, .. }) = st.regs.get(&d).cloned() {
+                    let fresh = sym.fresh("stored", "(_ BitVec 64)");
+                    st.value = format!("(store {} {key} {fresh})", st.value);
+                    if op & 0xE0 == 0xC0 && ins.imm & 1 != 0 {
+                        let r = if ins.imm == 0xf1 { 0 } else { s };
+                        st.regs.insert(r, Reg::S(Val::T(sym.fresh("fetched", "(_ BitVec 64)"))));
+                    }
+                    pc += 1;
+                    continue;
                 }
-                pc += 1;
-                continue;
             }
             if (cls == 2 || cls == 3) && (op & 0xE0) == 0x60 {
                 let n = size_of(op);
@@ -425,7 +485,7 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
             if cls == 5 || cls == 6 {
                 if op == 0x95 {
                     let r0 = scalar(st.regs.get(&0), "r0 at exit", pc)?;
-                    done.push(Path { conds: st.pc_conds, r0: r0.smt(32), trace: st.trace, reads: st.reads });
+                    done.push(Path { conds: st.pc_conds, r0: r0.smt(32), trace: st.trace, reads: st.reads, claimed: st.claimed });
                     break;
                 }
                 if op == 0x85 {
@@ -439,7 +499,7 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
                 }
                 let w = if cls == 5 { 64 } else { 32 };
                 let tgt = (pc as i64 + 1 + ins.off as i64) as usize;
-                if let Some(Reg::MapVal(found)) = st.regs.get(&d).cloned() {
+                if let Some(Reg::MapVal { found, .. }) = st.regs.get(&d).cloned() {
                     // NULL check on a lookup result.
                     let c = match (code, use_reg, ins.imm) {
                         (0x10, false, 0) => format!("(not {found})"),
@@ -474,24 +534,102 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String]) -> R<Vec<Path>> {
     Ok(done)
 }
 
-/// Helpers whose return value is modeled as an unknown scalar: map update/delete,
-/// ktime, trace_printk, pid_tgid, uid_gid, current_task, current_task_btf.
-const OPAQUE_HELPERS: [i32; 8] = [2, 3, 5, 6, 14, 15, 35, 158];
+/// Helpers whose return value is modeled as an unknown scalar:
+/// ktime, trace_printk, uid_gid, current_task, current_task_btf.
+const OPAQUE_HELPERS: [i32; 5] = [5, 6, 15, 35, 158];
+
+/// The 64-bit key a map helper operates on: the 8 bytes at the key pointer
+/// (r2, a stack slot). Unknown if we cannot read it, which stays sound.
+fn map_key(st: &State, sym: &mut Sym) -> String {
+    match st.regs.get(&2) {
+        Some(Reg::Fp(o)) => stack_term(&st.stack, *o, 8),
+        _ => None,
+    }
+    .unwrap_or_else(|| sym.fresh("key", "(_ BitVec 64)"))
+}
+
+fn clear_args(st: &mut State) {
+    for r in 1..6 {
+        st.regs.remove(&r);
+    }
+}
 
 fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
+    // Current pid_tgid: stable within the invocation, referable from the spec.
+    if hid == 14 {
+        let t = sym.self_tid();
+        st.regs.insert(0, Reg::S(Val::T(t)));
+        clear_args(st);
+        return Ok(());
+    }
+    // map_lookup_elem: pointer non-NULL iff the key is present.
     if hid == 1 {
-        let found = sym.fresh("found", "Bool");
-        st.regs.insert(0, Reg::MapVal(found));
-        for r in 1..6 {
-            st.regs.remove(&r);
+        let key = map_key(st, sym);
+        let found = format!("(select {} {key})", st.present);
+        st.regs.insert(0, Reg::MapVal { found, key, off: 0 });
+        clear_args(st);
+        return Ok(());
+    }
+    // map_update_elem(map, key, value, flags). flags: 0 ANY, 1 NOEXIST, 2 EXIST.
+    if hid == 2 {
+        let flags = match st.regs.get(&4) {
+            Some(Reg::S(Val::C(f))) => Some(*f),
+            _ => None,
+        };
+        let newval = match st.regs.get(&3) {
+            Some(Reg::Fp(o)) => stack_term(&st.stack, *o, 8),
+            _ => None,
+        };
+        match (flags, newval) {
+            (Some(flags), Some(newval)) if flags <= 2 => {
+                let key = map_key(st, sym);
+                let here = format!("(select {} {key})", st.present); // present before
+                let eexist = lit((-17i64) as u64, 64);
+                let enoent = lit((-2i64) as u64, 64);
+                let set_p = format!("(store {} {key} true)", st.present);
+                let set_v = format!("(store {} {key} {newval})", st.value);
+                if flags == 1 {
+                    st.claimed = true;
+                }
+                let (ret, pres, val) = match flags {
+                    1 => (
+                        Val::T(format!("(ite {here} {eexist} {})", lit(0, 64))),
+                        set_p,
+                        format!("(ite {here} {} {set_v})", st.value),
+                    ),
+                    2 => (
+                        Val::T(format!("(ite {here} {} {enoent})", lit(0, 64))),
+                        st.present.clone(),
+                        format!("(ite {here} {set_v} {})", st.value),
+                    ),
+                    // BPF_ANY always succeeds: a concrete 0, so the caller's
+                    // success test folds instead of forking an infeasible path.
+                    _ => (Val::C(0), set_p, set_v),
+                };
+                st.present = pres;
+                st.value = val;
+                st.regs.insert(0, Reg::S(ret));
+            }
+            _ => {
+                st.regs.insert(0, Reg::S(Val::T(sym.fresh("ret", "(_ BitVec 64)"))));
+            }
         }
+        clear_args(st);
+        return Ok(());
+    }
+    // map_delete_elem: clear the key; 0 if it was present, else -ENOENT.
+    if hid == 3 {
+        let key = map_key(st, sym);
+        let here = format!("(select {} {key})", st.present);
+        st.present = format!("(store {} {key} false)", st.present);
+        let ret = format!("(ite {here} {} {})", lit(0, 64), lit((-2i64) as u64, 64));
+        st.regs.insert(0, Reg::S(Val::T(ret)));
+        clear_args(st);
         return Ok(());
     }
     if OPAQUE_HELPERS.contains(&hid) {
         st.regs.insert(0, Reg::S(Val::T(sym.fresh("ret", "(_ BitVec 64)"))));
-        for r in 1..6 {
-            st.regs.remove(&r);
-        }
+        clear_args(st);
         return Ok(());
     }
     // 4/113 probe_read[_kernel]: byte copy, return 0 or -errno.
@@ -656,6 +794,12 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
         }).collect()
     };
 
+    // A lock-pattern shield guards only the sockets its classifier selects, so
+    // "attack_denied" is a property of the paths that actually take the atomic
+    // claim, not of paths that return early (wrong family, not an alg socket).
+    let is_lock = spec.get("pattern").and_then(|p| p.as_str()) == Some("lock");
+    let claim_paths = paths.iter().filter(|p| p.claimed).count();
+
     let mut results = Vec::new();
     for aname in ["none", "spec_fields_readable"] {
         let obligations = [
@@ -664,8 +808,29 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
             ("ret_valid", "true", format!("(not (or {ALLOW} {DENY}))")),
         ];
         for (oname, pre, neg) in obligations {
+            // For a lock, attack_denied ranges over the claim paths only. Guard
+            // against vacuity: the attack must be satisfiable on some feasible
+            // claim path, else "proved" would be empty (no claim, or claim
+            // unreachable under the attack).
+            if oname == "attack_denied" && is_lock {
+                let mut feasible = false;
+                for p in paths.iter().filter(|p| p.claimed) {
+                    if check(&prelude, &p.conds, &p.r0, &assumptions(aname, p), "attack", &[])?.0 == "sat" {
+                        feasible = true;
+                        break;
+                    }
+                }
+                if !feasible {
+                    results.push(json!({"assume": aname, "obligation": oname, "status": "FAILED",
+                        "cex": json!({"reason": "no feasible BPF_NOEXIST claim path satisfies the attack"})}));
+                    continue;
+                }
+            }
             let (mut status, mut cex) = ("proved", Json::Null);
             for p in &paths {
+                if oname == "attack_denied" && is_lock && !p.claimed {
+                    continue; // not a claim path: a non-deny here is not a lock failure
+                }
                 let (r, out) = check(&prelude, &p.conds, &p.r0, &assumptions(aname, p), &format!("(and {pre} {neg})"), &show)?;
                 if r == "sat" {
                     status = "refuted";
@@ -693,5 +858,52 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
         let disjoint = check(&prelude, &[], &lit(0, 32), &[], "(and attack benign)", &[])?.0 == "unsat";
         results.push(json!({"assume": aname, "obligation": "attack_benign_disjoint", "status": if disjoint { "ok" } else { "FAILED" }}));
     }
-    Ok(json!({"object": obj, "paths": paths.len(), "results": results}))
+    if is_lock {
+        results.extend(lock_pattern_proof()?);
+    }
+    Ok(json!({"object": obj, "paths": paths.len(), "claim_paths": claim_paths, "results": results}))
+}
+
+/// Prove the per-object single-entry (lock) pattern once, independent of any
+/// shield: two distinct threads contending on one key, with the atomic
+/// BPF_NOEXIST update as the kernel provides it (one of two concurrent updates
+/// succeeds, the other gets -EEXIST), over every interleaving.
+///
+/// A claim is: update(key, me, NOEXIST); on -EEXIST, look up the owner and
+/// enter only if it is us. "Entered" means the thread was let into the guarded
+/// region (claimed the slot or already owned it).
+fn lock_pattern_proof() -> R<Vec<Json>> {
+    // Interleaving: `first` runs its atomic update before `second`. The slot is
+    // present after the first update either way (success sets it, failure means
+    // it was already present), so the second update always gets -EEXIST.
+    let model = "\
+(declare-const t1 (_ BitVec 64))
+(declare-const t2 (_ BitVec 64))
+(declare-const p0 Bool)
+(declare-const owner0 (_ BitVec 64))
+(declare-const t1_first Bool)
+(define-fun fme () (_ BitVec 64) (ite t1_first t1 t2))
+(define-fun sme () (_ BitVec 64) (ite t1_first t2 t1))
+(define-fun f_succ () Bool (not p0))
+(define-fun owner1 () (_ BitVec 64) (ite f_succ fme owner0))
+(define-fun entered_first () Bool (or f_succ (= owner0 fme)))
+(define-fun entered_second () Bool (= owner1 sme))
+(define-fun e1 () Bool (ite t1_first entered_first entered_second))
+(define-fun e2 () Bool (ite t1_first entered_second entered_first))";
+    let obligations = [
+        // Two distinct threads can never both be inside the guarded region.
+        ("mutual_exclusion", "(and (distinct t1 t2) e1 e2)"),
+        // On a free slot exactly one of two contenders gets in (no deadlock).
+        ("no_deadlock_on_free_slot", "(and (not p0) (distinct t1 t2) (not e1) (not e2))"),
+        // A slot held by another thread denies the claimant.
+        ("held_by_other_denied", "(and p0 (distinct owner0 fme) (not f_succ) entered_first)"),
+    ];
+    let mut out = Vec::new();
+    for (name, bad) in obligations {
+        let script = format!("(set-logic QF_BV)\n{model}\n(assert {bad})\n(check-sat)");
+        let r = z3(&script)?;
+        out.push(json!({"assume": "noexist_atomic", "obligation": format!("pattern_lock_{name}"),
+            "status": if r == "unsat" { "proved" } else if r == "sat" { "refuted" } else { "unknown" }}));
+    }
+    Ok(out)
 }

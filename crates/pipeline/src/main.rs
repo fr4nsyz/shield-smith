@@ -155,12 +155,18 @@ fn z3_checks(z3: &Value) -> Vec<Check> {
         "ret_valid" => "the return value is always 0 or a valid -errno",
         "deny_path_exists" => "some path denies",
         "allow_path_exists" => "some path allows",
+        "pattern_lock_mutual_exclusion" => "lock pattern: two threads never both enter (assumes BPF_NOEXIST is atomic)",
+        "pattern_lock_no_deadlock_on_free_slot" => "lock pattern: on a free slot one contender always gets in",
+        "pattern_lock_held_by_other_denied" => "lock pattern: a slot held by another thread denies the claimant",
         _ => "",
     };
     let mut out = vec![];
     for r in z3["report"]["results"].as_array().into_iter().flatten() {
         let o = r["obligation"].as_str().unwrap_or("");
-        if r["assume"] != "spec_fields_readable" || what(o).is_empty() {
+        // Per-invocation obligations are reported under the readable-fields
+        // assumption; the lock-pattern proof is reported under noexist_atomic.
+        let want_assume = if o.starts_with("pattern_lock") { "noexist_atomic" } else { "spec_fields_readable" };
+        if r["assume"] != want_assume || what(o).is_empty() {
             continue;
         }
         let (status, mut detail) = match r["status"].as_str() {
@@ -498,7 +504,13 @@ fn spec_check(case_dir: &Path, work: &Path) {
 
 /// z3's own error messages for attack and benign, with each field declared at its width.
 fn smt_syntax(spec: &Value) -> Vec<String> {
-    let mut decl = String::new();
+    // Names the checker exposes to a stateful (lock) spec: the pre-invocation
+    // map and the current thread id.
+    let mut decl = String::from(
+        "(declare-const map_present (Array (_ BitVec 64) Bool))\n\
+         (declare-const map_value (Array (_ BitVec 64) (_ BitVec 64)))\n\
+         (declare-const self_tid (_ BitVec 64))\n",
+    );
     for (k, ch) in spec["fields"].as_object().into_iter().flatten() {
         let a = ch.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
         let w = a.last().filter(|_| a.len() > 1).and_then(|h| h[2].as_u64()).map(|n| n * 8).unwrap_or(64);

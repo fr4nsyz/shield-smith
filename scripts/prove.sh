@@ -9,14 +9,15 @@ cd "$root"
 inc="third_party/shirudo/upatches/kernel-cve"
 libbpf="third_party/shirudo/vendor/libbpf"
 
-# Find an LLVM toolchain if clang is not already on PATH.
+# z3 is always needed. clang + llvm-objcopy are needed only for the BPF
+# shields; the seccomp proof does without them.
+command -v z3 >/dev/null 2>&1 || { echo "error: z3 not found on PATH"; exit 1; }
 for d in "" /opt/homebrew/opt/llvm/bin /usr/lib/llvm-*/bin /usr/local/opt/llvm/bin; do
     if [ -n "$d" ]; then PATH="$d:$PATH"; fi
     command -v clang >/dev/null 2>&1 && command -v llvm-objcopy >/dev/null 2>&1 && break
 done
-for t in clang llvm-objcopy z3; do
-    command -v "$t" >/dev/null 2>&1 || { echo "error: $t not found on PATH"; exit 1; }
-done
+have_clang=0
+command -v clang >/dev/null 2>&1 && command -v llvm-objcopy >/dev/null 2>&1 && have_clang=1
 
 echo "building checker..."
 cargo build --release -q -p checker
@@ -33,6 +34,13 @@ set -- \
   "CVE-2026-31431 Copy Fail (stateless)|third_party/shirudo/upatches/kernel-cve/sources/cve-2026-31431-crypto-algif-aead-copy-fail/mitigation/cve-2026-31431-alg-splice-block.bpf.c|experiments/e1-copyfail/spec-copyfail.json"
 
 rc=0
+if [ ! -e "$inc/vmlinux.h" ] || [ "$have_clang" = 0 ]; then
+    echo
+    [ -e "$inc/vmlinux.h" ] || echo "note: $inc/vmlinux.h is absent; run scripts/setup.sh to fetch it."
+    [ "$have_clang" = 1 ] || echo "note: clang/llvm-objcopy not found; the BPF shield proofs need them."
+    echo "      skipping the BPF-LSM shield proofs; the seccomp proof below still runs."
+    set --
+fi
 for row in "$@"; do
     name=${row%%|*}; rest=${row#*|}; src=${rest%%|*}; spec=${rest#*|}
     echo

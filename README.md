@@ -118,10 +118,13 @@ The one assumption this rests on is that `BPF_NOEXIST` is atomic, which the kern
 ## Reproduce the proofs
 
 ```
+./scripts/setup.sh   # once: fetch third-party sources (see note below)
 ./scripts/prove.sh
 ```
 
-Builds the checker and runs it on the four shields in this tree (two stateless filters, two lock-pattern race shields), printing every z3 obligation. Needs `clang`, `llvm-objcopy` and `z3` on `PATH` (it also looks in the usual LLVM install dirs). The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
+`prove.sh` builds the checker and runs it on the four BPF-LSM shields in this tree (two stateless filters, two lock-pattern race shields) plus the seccomp filter, printing every z3 obligation. The seccomp proof needs only `z3`; the BPF proofs also need `clang` and `llvm-objcopy` (it looks in the usual LLVM install dirs) and `vmlinux.h`.
+
+`vmlinux.h` and some shield sources live in `third_party/shirudo`, which is not committed (its own license, and a 4 MB generated header). `scripts/setup.sh` clones it at a pinned commit. If that tree is access-restricted, `prove.sh` still runs the seccomp proof, and you can point the checker's include dir at any recent kernel's `vmlinux.h` (`bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h`) to run the BPF proofs. The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
 
 ## Layout
 

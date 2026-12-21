@@ -13,7 +13,8 @@ PIN=/sys/fs/bpf/shieldsmith_demo
 . "$(dirname "$0")/config.sh"
 
 node() { limactl shell "$VM" -- "$@"; }
-pod()  { kubectl -n shieldsmith-demo exec deploy/workload -- sh -c "$1"; }
+kube() { limactl shell "$VM" -- env KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl "$@"; }
+pod()  { kube -n shieldsmith-demo exec deploy/workload -- sh -c "$1"; }
 
 unload() { node sudo rm -rf "$PIN" 2>/dev/null || true; }
 load() {

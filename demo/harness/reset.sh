@@ -8,5 +8,6 @@
 set -eu
 VM=${SHIELDSMITH_DEMO_VM:-shieldsmith-ga}
 limactl shell "$VM" -- sudo rm -rf /sys/fs/bpf/shieldsmith_demo 2>/dev/null || true
-kubectl -n shieldsmith-demo rollout restart deploy/workload >/dev/null 2>&1 || true
-kubectl -n shieldsmith-demo rollout status deploy/workload --timeout=60s >/dev/null 2>&1 || true
+kube() { limactl shell "$VM" -- env KUBECONFIG=/etc/rancher/k3s/k3s.yaml kubectl "$@"; }
+kube -n shieldsmith-demo rollout restart deploy/workload >/dev/null 2>&1 || true
+kube -n shieldsmith-demo rollout status deploy/workload --timeout=60s >/dev/null 2>&1 || true

@@ -16,6 +16,14 @@ spec:
     metadata:
       labels: { app: workload }
     spec:
+      # Still unprivileged and non-root with every capability dropped. Only
+      # the sandbox profiles are unconfined: the default seccomp and AppArmor
+      # profiles both block AF_ALG socket ops (EACCES), which would mask the
+      # shield's effect. Relaxing them lets the vulnerable path reach the
+      # kernel so the before/after difference is attributable to the shield.
+      securityContext:
+        seccompProfile: { type: Unconfined }
+        appArmorProfile: { type: Unconfined }
       containers:
         - name: shell
           image: ubuntu:24.04

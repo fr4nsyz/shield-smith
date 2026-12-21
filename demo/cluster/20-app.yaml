@@ -9,9 +9,11 @@ data:
   default.conf: |
     server {
       listen 8080;
-      location = /         { return 200 "shieldsmith demo app\n"; }
-      location /orders     { proxy_pass http://orders.shieldsmith-demo.svc.cluster.local/; }
-      location /inventory  { proxy_pass http://inventory.shieldsmith-demo.svc.cluster.local/; }
+      location = /          { return 200 "shieldsmith demo app\n"; }
+      location = /orders    { return 302 /orders/; }
+      location = /inventory { return 302 /inventory/; }
+      location /orders/     { proxy_pass http://orders.shieldsmith-demo.svc.cluster.local/; }
+      location /inventory/  { proxy_pass http://inventory.shieldsmith-demo.svc.cluster.local/; }
     }
 ---
 apiVersion: apps/v1
@@ -29,13 +31,14 @@ spec:
     spec:
       containers:
         - name: nginx
-          image: nginx:1.27-alpine
+          image: nginxinc/nginx-unprivileged:1.27-alpine
           ports: [{ containerPort: 8080 }]
           volumeMounts:
             - { name: conf, mountPath: /etc/nginx/conf.d }
           securityContext:
             allowPrivilegeEscalation: false
-            capabilities: { drop: ["ALL"], add: ["NET_BIND_SERVICE"] }
+            runAsNonRoot: true
+            capabilities: { drop: ["ALL"] }
       volumes:
         - name: conf
           configMap: { name: app-nginx }

@@ -4,7 +4,7 @@ Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check i
 
 ## The problem
 
-A kernel CVE can sit unpatched for weeks while a fixed kernel is built, tested and rolled out. A shield closes that window: a small BPF program attached to a kernel security hook that refuses the exploit's trigger. Projects such as Shirudo already sign, distribute and attest shields. Shirudo's docs say it "establishes provenance, not correctness". Nothing checks that a shield actually works.
+A kernel CVE can sit unpatched for weeks while a fixed kernel is built, tested and rolled out. A shield closes that window: a small BPF program attached to a kernel security hook that refuses the exploit's trigger. A delivery tool can sign, distribute and attest a shield, but that establishes provenance, not correctness. Nothing checks that a shield actually works.
 
 A shield is correct only if all of these hold:
 
@@ -40,22 +40,22 @@ Shields are a tool for a subset of CVEs, not all of them.
 
 ## Scope: now and later
 
-Shirudo delivers a mitigation (a signed "upatch") in three forms:
+A runtime mitigation can take three forms:
 
 1. **BPF programs** attached to kernel hooks (lsm, fentry/fexit, fmod_ret, kprobe, tp_btf, and the network kinds). They gate or observe a path without changing kernel code.
 2. **Kernel Livepatches** that replace a vulnerable function's body, the way kpatch does. This reaches bugs no hook sits in front of, such as memory corruption deep in a driver or the network receive path.
 3. **Userspace runtime patches** for application and language runtimes (C/C++, Go, Java) through uprobes and USDT.
 
-**The long-term goal is to generate and verify mitigations across all three.** That is the full scope shield-smith aims at, because it is the full scope of what Shirudo ships.
+**The long-term goal is to generate and verify mitigations across all three.**
 
-**What is implemented today is the BPF-program form**, plus one mechanism outside Shirudo's upatch set (see below). shield-smith generates and checks BPF-LSM shields; it does not yet generate Livepatches or userspace patches. Within the BPF form, two jobs come out of the same pipeline:
+**What is implemented today is the BPF-program form**, plus one mechanism outside it (see below). shield-smith generates and checks BPF-LSM shields; it does not yet generate Livepatches or userspace patches. Within the BPF form, two jobs come out of the same pipeline:
 
 - **Preventers.** For a bug an attacker reaches through a syscall or LSM hook (a race or a logic or permission flaw), the shield refuses the trigger. This is where the full set of checks applies: it blocks the attack, and the z3 and coverage checks argue that the block holds.
 - **Detectors.** For memory corruption with no hook in front of it, a BPF program can watch the vulnerable path but not safely block it. There "verification" means the coverage check: does the program observe every route to the bug. The real fix for these is a Livepatch, which is future scope.
 
-Shirudo's own kernel-CVE examples show the same split: a block for the syscall-reachable AF_ALG bug, and detectors for the e1000, netem and RPL corruption bugs.
+Real-world shields show the same split: a block for the syscall-reachable AF_ALG bug, and detectors for the e1000, netem and RPL corruption bugs.
 
-**The verification is not tied to Shirudo or to eBPF.** It asks the same question of any mitigation that classifies and refuses: does it deny every attack input and allow every normal one. As the first step beyond BPF-LSM, the checker also verifies **seccomp** classic-BPF filters: given the `struct sock_filter[]` and the attack/benign predicates over the syscall number and arguments, it symbolically executes every path and proves the obligations with z3. The worked case is CVE-2021-3493 (unprivileged-userns OverlayFS privilege escalation), mitigated by a filter that blocks creating a new user namespace; the checker proves the filter denies `clone`/`unshare` with `CLONE_NEWUSER` and blocks `clone3` outright (its flags sit behind a pointer seccomp cannot read). See [docs/mechanisms.md](docs/mechanisms.md) for the mechanism roadmap and which guarantee each one carries.
+**The verification is not tied to any delivery tool or to eBPF.** It asks the same question of any mitigation that classifies and refuses: does it deny every attack input and allow every normal one. As the first step beyond BPF-LSM, the checker also verifies **seccomp** classic-BPF filters: given the `struct sock_filter[]` and the attack/benign predicates over the syscall number and arguments, it symbolically executes every path and proves the obligations with z3. The worked case is CVE-2021-3493 (unprivileged-userns OverlayFS privilege escalation), mitigated by a filter that blocks creating a new user namespace; the checker proves the filter denies `clone`/`unshare` with `CLONE_NEWUSER` and blocks `clone3` outright (its flags sit behind a pointer seccomp cannot read). See [docs/mechanisms.md](docs/mechanisms.md) for the mechanism roadmap and which guarantee each one carries.
 
 ## How we solve it
 
@@ -124,7 +124,7 @@ The one assumption this rests on is that `BPF_NOEXIST` is atomic, which the kern
 
 `prove.sh` builds the checker and runs it on the four BPF-LSM shields in this tree (two stateless filters, two lock-pattern race shields) plus the seccomp filter, printing every z3 obligation. The seccomp proof needs only `z3`; the BPF proofs also need `clang` and `llvm-objcopy` (it looks in the usual LLVM install dirs) and `vmlinux.h`.
 
-`vmlinux.h` and some shield sources live in `third_party/shirudo`, which is not committed (its own license, and a 4 MB generated header). `scripts/setup.sh` clones it at a pinned commit. If that tree is access-restricted, `prove.sh` still runs the seccomp proof, and you can point the checker's include dir at any recent kernel's `vmlinux.h` (`bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h`) to run the BPF proofs. The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
+The verifier was tested against real shields from [Shirudo](https://github.com/shirudo-dev/shirudo). Its `vmlinux.h` and one of the test shields live in `third_party/shirudo`, which is not committed (its own license, and a 4 MB generated header). `scripts/setup.sh` clones it at a pinned commit. If that tree is unavailable, `prove.sh` still runs the seccomp proof, and you can point the checker's include dir at any recent kernel's `vmlinux.h` (`bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h`) to run the BPF proofs. The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
 
 ## Layout
 

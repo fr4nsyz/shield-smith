@@ -40,9 +40,9 @@ The two proven BPF patterns and the mechanism-independent pattern proofs live in
   architectures (arm64, riscv64) needs a memory-model analysis we do not yet
   do, so it is not claimed proven.
 - **Tetragon / plain libbpf delivery**: emit a verified stateless shield for a
-  loader other than Shirudo. Reuses every check; the limit is that only
+  general libbpf loader. Reuses every check; the limit is that only
   stateless filters map cleanly onto a `TracingPolicy`.
-- **Kernel Livepatch** (replace a function body): this is Shirudo scope, but
+- **Kernel Livepatch** (replace a function body): on the roadmap, but
   verifying a replacement is program equivalence, a different and much harder
   problem than classification. We will not present a generated Livepatch as
   verified until that is solved; coverage and spec adequacy still apply.

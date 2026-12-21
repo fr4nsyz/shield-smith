@@ -4,10 +4,10 @@ Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check i
 
 ## Demo
 
-https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4
+<video src="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4" poster="docs/demo/poster.png" width="720" controls muted loop></video>
 
-<!-- Fallback for viewers that do not inline-play the link above: -->
-<a href="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4"><img src="docs/demo/poster.png" alt="shield-smith demo: independent verification of kernel-CVE mitigation shields" width="640"></a>
+<!-- Fallback for viewers that do not render the video tag above (click to play): -->
+<a href="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4"><img src="docs/demo/poster.png" alt="shield-smith demo: independent verification of kernel-CVE mitigation shields" width="720"></a>
 
 A silent walkthrough: the problem, the z3 checker, the lock pattern, seccomp beyond eBPF, `./scripts/prove.sh` reproducing every obligation live, and the shield blocking the exploit on a live cluster node.
 

@@ -1,7 +1,8 @@
 //! Check a BPF-LSM shield against an attack/benign spec with z3.
 //!
-//! Scope: verifier-bounded, single-function programs; probe-read helpers 4/113,
-//! map lookups (contents unknown) and a few helpers with unknown return values.
+//! Scope: verifier-bounded, single-function programs; probe-read helpers
+//! 4/113/115, map lookups (contents unknown) and a few helpers with unknown
+//! return values.
 //! Kernel memory is one symbolic byte array shared by program and spec, so
 //! both refer to the same kernel values.
 
@@ -493,7 +494,11 @@ fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
         }
         return Ok(());
     }
-    if hid != 4 && hid != 113 {
+    // 4/113 probe_read[_kernel]: byte copy, return 0 or -errno.
+    // 115 probe_read_kernel_str: same byte copy, but returns a string
+    // length (>0) or -errno; modeled as an unconstrained signed value so
+    // both the found and not-found branches of a name compare stay open.
+    if hid != 4 && hid != 113 && hid != 115 {
         return Err(format!("helper {hid} at {pc}"));
     }
     let (dst, size, src) = (st.regs.get(&1).cloned(), st.regs.get(&2).cloned(), st.regs.get(&3).cloned());
@@ -508,7 +513,12 @@ fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
     }
     st.reads.push((sv, ok.clone(), pc));
     let err = sym.fresh("err", "(_ BitVec 64)");
-    st.regs.insert(0, Reg::S(Val::T(format!("(ite {ok} {} {err})", lit(0, 64)))));
+    let ret = if hid == 115 {
+        sym.fresh("strret", "(_ BitVec 64)")
+    } else {
+        format!("(ite {ok} {} {err})", lit(0, 64))
+    };
+    st.regs.insert(0, Reg::S(Val::T(ret)));
     for r in 1..6 {
         st.regs.remove(&r);
     }

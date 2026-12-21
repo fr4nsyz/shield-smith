@@ -38,6 +38,23 @@ Scope:
 
 Shields are a tool for a subset of CVEs, not all of them.
 
+## Scope: now and later
+
+Shirudo delivers a mitigation (a signed "upatch") in three forms:
+
+1. **BPF programs** attached to kernel hooks (lsm, fentry/fexit, fmod_ret, kprobe, tp_btf, and the network kinds). They gate or observe a path without changing kernel code.
+2. **Kernel Livepatches** that replace a vulnerable function's body, the way kpatch does. This reaches bugs no hook sits in front of, such as memory corruption deep in a driver or the network receive path.
+3. **Userspace runtime patches** for application and language runtimes (C/C++, Go, Java) through uprobes and USDT.
+
+**The long-term goal is to generate and verify mitigations across all three.** That is the full scope shield-smith aims at, because it is the full scope of what Shirudo ships.
+
+**What is implemented today is the BPF-program form only.** shield-smith generates and checks BPF shields; it does not yet generate Livepatches or userspace patches. Within the BPF form, two jobs come out of the same pipeline:
+
+- **Preventers.** For a bug an attacker reaches through a syscall or LSM hook (a race or a logic or permission flaw), the shield refuses the trigger. This is where the full set of checks applies: it blocks the attack, and the z3 and coverage checks argue that the block holds.
+- **Detectors.** For memory corruption with no hook in front of it, a BPF program can watch the vulnerable path but not safely block it. There "verification" means the coverage check: does the program observe every route to the bug. The real fix for these is a Livepatch, which is future scope.
+
+Shirudo's own kernel-CVE examples show the same split: a block for the syscall-reachable AF_ALG bug, and detectors for the e1000, netem and RPL corruption bugs.
+
 ## How we solve it
 
 The writer (an AI) is never trusted. Separate checks each answer one of the questions above. Their concrete failures go back to the writer until the shield passes or the loop gives up.

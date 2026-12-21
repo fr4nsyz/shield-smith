@@ -1,0 +1,22 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  formal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install z3
+        run: sudo apt-get update && sudo apt-get install -y z3
+      # The formal core builds on any OS; the per-CVE behavior binaries are
+      # Linux-only and need a VM, so they are not built here.
+      - name: build the checker, pipeline and coverage crates
+        run: cargo build --release -p checker -p pipeline -p kgraph
+      # The seccomp proof needs only z3 (no clang, no third_party/shirudo),
+      # so it reproduces in CI. The BPF-LSM proofs need vmlinux.h (see
+      # scripts/setup.sh) and run in the VM, not here.
+      - name: reproduce the seccomp proof
+        run: cargo test --release -p checker --test seccomp

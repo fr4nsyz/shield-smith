@@ -36,7 +36,9 @@ fn lit32(v: u64) -> String {
     format!("(_ bv{} 32)", v & 0xffff_ffff)
 }
 
-/// 32-bit value loaded from seccomp_data at byte offset `k`.
+/// 32-bit value loaded from seccomp_data at byte offset `k`. Assumes a
+/// little-endian target (low word of a 64-bit arg at the lower offset), which
+/// holds for x86_64 and aarch64-LE; a big-endian target would swap the halves.
 fn data_word(k: u32) -> R<String> {
     Ok(match k {
         0 => "nr".into(),
@@ -183,13 +185,48 @@ fn prelude() -> Vec<String> {
     p
 }
 
-fn sat(prelude: &[String], conds: &[String], extra: &[String], goal: &str) -> R<bool> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Solved {
+    Sat,
+    Unsat,
+    Unknown,
+}
+
+/// Classify z3's first output line. Only "unsat" discharges a proof; a
+/// timeout ("unknown"), a solver error, or anything else is Unknown, never
+/// mistaken for unsat.
+pub fn classify(z3_first_line: &str) -> Solved {
+    match z3_first_line.trim() {
+        "unsat" => Solved::Unsat,
+        "sat" => Solved::Sat,
+        _ => Solved::Unknown,
+    }
+}
+
+/// Fold the per-path results of one obligation into a status. A refutation
+/// (any Sat) outranks everything; an undecided path (Unknown) blocks a proof;
+/// only all-Unsat proves.
+pub fn verdict(per_path: &[Solved]) -> &'static str {
+    if per_path.contains(&Solved::Sat) {
+        "refuted"
+    } else if per_path.contains(&Solved::Unknown) {
+        "unknown"
+    } else {
+        "proved"
+    }
+}
+
+fn solve(prelude: &[String], conds: &[String], extra: &[String], goal: &str) -> R<Solved> {
     let mut s = prelude.to_vec();
     for c in conds.iter().chain(extra).chain(std::iter::once(&goal.to_string())) {
         s.push(format!("(assert {c})"));
     }
     s.push("(check-sat)".into());
-    Ok(crate::z3(&s.join("\n"))?.lines().next().unwrap_or("") == "sat")
+    Ok(classify(crate::z3(&s.join("\n"))?.lines().next().unwrap_or("")))
+}
+
+fn sat(prelude: &[String], conds: &[String], extra: &[String], goal: &str) -> R<bool> {
+    Ok(solve(prelude, conds, extra, goal)? == Solved::Sat)
 }
 
 /// A seccomp return is a "deny" if its action is a killing, trap or errno one.
@@ -214,30 +251,25 @@ pub fn verify(filter: &[(u16, u8, u8, u32)], spec: &Json) -> R<Json> {
 
     let mut results = vec![];
     // attack_denied: no path lets an attack input through without a deny action.
-    let mut status = "proved";
-    let mut cex = Json::Null;
-    for p in &paths {
-        let not_deny = format!("(not {})", deny_expr(&p.ret));
-        if sat(&pre, &p.conds, &[attack.clone()], &not_deny)? {
-            status = "refuted";
-            cex = json!({"conds": p.conds, "ret": p.ret});
-            break;
+    // benign_allowed: no benign input is denied. Each obligation proves only
+    // when every path's refutation query is unsat; a Sat path is a
+    // counterexample (refuted), an Unknown path leaves it undecided.
+    for (name, pred, bad) in [
+        ("attack_denied", &attack, deny_expr as fn(&str) -> String),
+        ("benign_allowed", &benign, allow_expr as fn(&str) -> String),
+    ] {
+        let mut per_path = Vec::with_capacity(paths.len());
+        let mut cex = Json::Null;
+        for p in &paths {
+            let not_bad = format!("(not {})", bad(&p.ret));
+            let r = solve(&pre, &p.conds, &[pred.clone()], &not_bad)?;
+            if r == Solved::Sat && cex.is_null() {
+                cex = json!({"conds": p.conds, "ret": p.ret});
+            }
+            per_path.push(r);
         }
+        results.push(json!({"obligation": name, "status": verdict(&per_path), "cex": cex}));
     }
-    results.push(json!({"obligation": "attack_denied", "status": status, "cex": cex}));
-
-    // benign_allowed: no benign input is denied.
-    let mut status = "proved";
-    let mut cex = Json::Null;
-    for p in &paths {
-        let not_allow = format!("(not {})", allow_expr(&p.ret));
-        if sat(&pre, &p.conds, &[benign.clone()], &not_allow)? {
-            status = "refuted";
-            cex = json!({"conds": p.conds, "ret": p.ret});
-            break;
-        }
-    }
-    results.push(json!({"obligation": "benign_allowed", "status": status, "cex": cex}));
 
     // Sanity: attack and benign are each reachable and disjoint.
     let attack_sat = paths.iter().try_fold(false, |acc, p| Ok::<_, String>(acc || sat(&pre, &p.conds, &[], &attack)?))?;

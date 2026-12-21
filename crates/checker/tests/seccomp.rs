@@ -41,3 +41,23 @@ fn clone_newuser_filter() {
     let rep2 = checker::seccomp::verify(&no_clone3, &spec).unwrap();
     assert_eq!(status(&rep2, "attack_denied"), "refuted", "omitting the clone3 guard must refute: {rep2:#}");
 }
+
+#[test]
+fn unknown_is_not_a_proof() {
+    use checker::seccomp::Solved::{self, Sat, Unknown, Unsat};
+    // z3's answer: only "unsat" discharges a proof obligation; a timeout
+    // ("unknown"), a solver error, or anything else must not read as unsat.
+    assert_eq!(checker::seccomp::classify("unsat"), Unsat);
+    assert_eq!(checker::seccomp::classify("sat"), Sat);
+    assert_eq!(checker::seccomp::classify("unknown"), Unknown);
+    assert_eq!(checker::seccomp::classify(""), Unknown);
+
+    // Folding per-path results into an obligation: a refutation (any Sat)
+    // wins; an undecided path (Unknown) blocks a proof; only all-Unsat proves.
+    let v = checker::seccomp::verdict;
+    assert_eq!(v(&[Unsat, Unsat]), "proved");
+    assert_eq!(v(&[Unsat, Unknown]), "unknown", "an unknown path must not prove");
+    assert_eq!(v(&[Sat, Unsat]), "refuted");
+    assert_eq!(v(&[Unknown, Sat]), "refuted", "a refutation outranks an unknown");
+    assert_eq!(v(&[] as &[Solved]), "proved");
+}

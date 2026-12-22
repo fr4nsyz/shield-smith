@@ -11,6 +11,8 @@ Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check i
 
 A screen recording of the real pipeline for CVE-2025-39964 (AF_ALG), traced phase by phase on the architecture diagram: a shield is generated, compiled and kernel-verified, behavior-tested on a live node (round 1 fails, the counterexample is fed back, round 2 passes), proved over every input by the z3 checker, and reported.
 
+That end-to-end run took **2 minutes 48 seconds** wall clock, measured from the run log (`pipeline/runs/cve-2025-39964/20261220-020133`): CVE in, two shield-generation rounds (~160s of the total), with compile, kernel verify, behavior tests, and the report taking seconds. The video compresses the long waits.
+
 ## The problem
 
 A kernel CVE can sit unpatched for weeks while a fixed kernel is built, tested and rolled out. A shield closes that window: a small BPF program attached to a kernel security hook that refuses the exploit's trigger. A delivery tool can sign, distribute and attest a shield, but that establishes provenance, not correctness. Nothing checks that a shield actually works.

@@ -4,10 +4,9 @@ Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check i
 
 ## Demo
 
-<video src="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4" poster="docs/demo/poster.png" width="720" controls muted loop></video>
+[![shield-smith: the real pipeline traced on the architecture diagram](docs/demo/shield-smith.gif)](https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4)
 
-<!-- Fallback for viewers that do not render the video tag above (click to play): -->
-<a href="https://github.com/fr4nsyz/shield-smith/raw/main/docs/demo/shield-smith.mp4"><img src="docs/demo/poster.png" alt="shield-smith demo: independent verification of kernel-CVE mitigation shields" width="720"></a>
+<sub>Click for the full-resolution video.</sub>
 
 A screen recording of the real pipeline for CVE-2025-39964 (AF_ALG), traced phase by phase on the architecture diagram: a shield is generated, compiled and kernel-verified, behavior-tested on a live node (round 1 fails, the counterexample is fed back, round 2 passes), proved over every input by the z3 checker, and reported.
 

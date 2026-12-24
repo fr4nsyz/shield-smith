@@ -9,8 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: install z3
-        run: sudo apt-get update && sudo apt-get install -y z3
+      - name: install z3 and clang
+        run: sudo apt-get update && sudo apt-get install -y z3 clang
       # The formal core builds on any OS; the per-CVE behavior binaries are
       # Linux-only and need a VM, so they are not built here.
       - name: build the checker, pipeline and coverage crates
@@ -20,3 +20,9 @@ jobs:
       # scripts/setup.sh) and run in the VM, not here.
       - name: reproduce the seccomp proof
         run: cargo test --release -p checker --test seccomp
+      # Specification, compilers, translation check and verdict rules, against
+      # a small stand-in vmlinux.h. Tests that need third_party skip themselves.
+      - name: specification and translation tests
+        run: cargo test --release -p ir -p pipeline && cargo test --release -p checker --test translate
+      - name: driver tests
+        run: cargo test --release --manifest-path driver/Cargo.toml

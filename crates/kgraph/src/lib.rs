@@ -131,7 +131,7 @@ struct Group {
 }
 
 /// Which syscalls reach the target functions without first running a denying hook.
-/// `accepted` holds (route substring, reason) pairs a person reviewed and judged infeasible.
+/// `accepted` holds (whole route, reason) pairs a person reviewed and judged infeasible.
 pub fn coverage(g: &Graph, targets: &[(String, String)], sections: &[String], accepted: &[(String, String)]) -> Value {
     let mut tf: Vec<u32> = vec![];
     let mut tinfo = vec![];
@@ -177,7 +177,7 @@ pub fn coverage(g: &Graph, targets: &[(String, String)], sections: &[String], ac
     }
     let mut gs: Vec<(String, Group)> = groups.into_iter().collect();
     gs.sort_by_key(|(_, x)| (x.depth, x.syscalls.len()));
-    let accept = |k: &str| accepted.iter().find(|(r, _)| k.contains(r.as_str())).map(|x| x.1.clone());
+    let accept = |k: &str| accepted.iter().find(|(r, _)| k == r).map(|x| x.1.clone());
     let mut open = 0;
     let mut review = 0;
     let routes: Vec<Value> = gs.iter().map(|(k, x)| {

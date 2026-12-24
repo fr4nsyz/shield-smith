@@ -1,8 +1,9 @@
 //! Host driver: sequences the build VM, the test VM and the writer.
 //!
 //! check <case dir> <shield.bpf.c> <work dir>   run every check on one shield
+//! build <case dir> <work dir>                  generate the shield from the case's specification, then check it
 //! loop <case dir> [rounds]                     writer + checks until pass or stop
-//! spec <case dir> [rounds]                     spec author + validation; writes <case>/spec.draft.json
+//! spec <case dir> [rounds]                     spec author + validation; writes <case>/ir.draft.json
 //!
 //! Env: SHIELDSMITH_BUILD_VM (default shieldsmith-build); SHIELDSMITH_TEST_VM overrides the case's test_vm (default shieldsmith).
 
@@ -56,9 +57,24 @@ fn check(case: &Path, shield: &Path, work: &Path) -> String {
         let line = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or("null");
         fs::write(work.join("vm.json"), line).unwrap();
     }
-    let (_, out) = shell(&bvm, &[&bin("shieldsmith"), "report", &case.display().to_string(), &w]);
+    // A reused work directory may still hold the last run's verdict.
+    let _ = fs::remove_file(work.join("status"));
+    let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "report", &case.display().to_string(), &w]);
+    if !ok {
+        panic!("report failed: {out}");
+    }
     print!("{out}");
     fs::read_to_string(work.join("status")).unwrap_or_default()
+}
+
+fn build(case: &Path, work: &Path) {
+    let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
+    let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "compile", &case.display().to_string(), &work.display().to_string()]);
+    if !ok {
+        eprint!("{out}");
+        std::process::exit(1);
+    }
+    check(case, &work.join("shield.bpf.c"), work);
 }
 
 /// A fresh writer session: no tools, no user settings, CLAUDE.md or memory, run from an empty directory.
@@ -89,7 +105,7 @@ fn run_loop(case: &Path, rounds: usize) {
     let scratch = std::env::temp_dir().join(format!("shieldsmith-writer-{name}-{stamp}"));
     let mut prompt = base.clone();
     let mut last_sig = String::new();
-    let mut verdict = "stopped: round limit";
+    let mut verdict = "REJECTED: round limit";
     for r in 1..=rounds {
         let dir = run.join(format!("round-{r}"));
         fs::create_dir_all(&dir).unwrap();
@@ -107,12 +123,19 @@ fn run_loop(case: &Path, rounds: usize) {
         let status = check(case, &shield, &dir);
         let mut lines = status.lines();
         let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
-        if res == "pass" {
-            verdict = "pass: no check failed";
+        // Unchecked layers are not the writer's to fix, so only a rejection goes back to it.
+        match res {
+            "VERIFIED" => verdict = "VERIFIED: every mandatory check passed",
+            "PARTIALLY_VERIFIED" => verdict = "PARTIALLY_VERIFIED: no check failed, some did not run or did not decide",
+            "UNVERIFIED" => verdict = "UNVERIFIED: no check failed, but nothing beyond compile and load passed",
+            "REJECTED" => {}
+            _ => verdict = "stopped: no report",
+        }
+        if res != "REJECTED" {
             break;
         }
         if sig == last_sig {
-            verdict = "stopped: same failures twice in a row";
+            verdict = "REJECTED: same failures twice in a row";
             break;
         }
         last_sig = sig;
@@ -167,9 +190,9 @@ fn run_spec(case: &Path, rounds: usize) {
         let mut lines = status.lines();
         let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
         if res == "pass" {
-            fs::copy(dir.join("spec.json"), case.join("spec.draft.json")).unwrap();
-            fs::write(case.join("spec.draft.md"), format!("Drafted by a fresh AI session (run {}), validated mechanically, NOT reviewed by a person.\n\n{reply}", dir.strip_prefix(repo()).unwrap_or(&dir).display())).unwrap();
-            verdict = format!("pass: valid draft written to {}", case.join("spec.draft.json").display());
+            fs::copy(dir.join("spec.json"), case.join("ir.draft.json")).unwrap();
+            fs::write(case.join("ir.draft.md"), format!("Drafted by a fresh AI session (run {}), validated mechanically, NOT reviewed by a person.\n\n{reply}", dir.strip_prefix(repo()).unwrap_or(&dir).display())).unwrap();
+            verdict = format!("pass: valid draft written to {}", case.join("ir.draft.json").display());
             break;
         }
         if sig == last {
@@ -190,10 +213,11 @@ fn main() {
         Some("check") if a.len() == 5 => {
             check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]));
         }
+        Some("build") if a.len() == 4 => build(&abs(&a[2]), &abs(&a[3])),
         Some("loop") if a.len() >= 3 => run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4)),
         Some("spec") if a.len() >= 3 => run_spec(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(3)),
         _ => {
-            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | loop <case> [rounds] | spec <case> [rounds]");
+            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | build <case> <work> | loop <case> [rounds] | spec <case> [rounds]");
             std::process::exit(2);
         }
     }

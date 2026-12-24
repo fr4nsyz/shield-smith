@@ -68,8 +68,7 @@ fn copy_fail_mutants() {
 
 /// Regression: the two stateful lock shields prove, and seeded breakages fail.
 /// Guards the concrete-map model and the claim-path-restricted attack_denied.
-#[test]
-fn lock_shields() {
+fn lock_shield(only: &str) {
     let root = repo();
     let inc = root.join("third_party/shirudo/upatches/kernel-cve");
     let libbpf = root.join("third_party/shirudo/vendor/libbpf");
@@ -97,6 +96,8 @@ fn lock_shields() {
     ];
 
     let mut bad = vec![];
+    let cases: Vec<_> = cases.into_iter().filter(|c| c.0 == only).collect();
+    assert_eq!(cases.len(), 1, "{only}");
     for (name, src, spec_path, edits, want_ad) in cases {
         let mut s = std::fs::read_to_string(root.join(src)).unwrap();
         for (o, n) in &edits {
@@ -129,4 +130,29 @@ fn lock_shields() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn lock_afalg() {
+    lock_shield("afalg");
+}
+
+#[test]
+fn lock_afalg_never_deny() {
+    lock_shield("afalg_never_deny");
+}
+
+#[test]
+fn lock_afalg_no_claim() {
+    lock_shield("afalg_no_claim");
+}
+
+#[test]
+fn lock_reuse() {
+    lock_shield("reuse");
+}
+
+#[test]
+fn lock_reuse_never_deny() {
+    lock_shield("reuse_never_deny");
 }

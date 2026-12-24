@@ -20,8 +20,8 @@ Guarantee tiers, strongest first:
 
 | Mechanism | What it is | Guarantee today |
 |---|---|---|
-| BPF-LSM shield, stateless filter | An LSM/fmod_ret eBPF program that denies on a predicate over hook arguments | proved (attack denied, normal allowed, return valid) + tested + covered |
-| BPF-LSM shield, lock pattern | Same, but guards a per-object slot with an atomic `BPF_NOEXIST` claim for race bugs | proved per invocation over the claim paths, plus the lock-pattern invariant proved once across interleavings (assumes `BPF_NOEXIST` atomicity, a kernel hash-map guarantee) + tested + covered |
+| BPF-LSM shield, stateless filter | An LSM/fmod_ret eBPF program that denies on a predicate over hook arguments | proved (attack denied, normal allowed, return valid; bytecode equals the [typed specification](specification.md) if there is one) + tested + covered |
+| BPF-LSM shield, lock pattern | Same, but guards a per-object slot with an atomic `BPF_NOEXIST` claim for race bugs | proved per invocation over the claim paths, plus the lock-pattern invariant proved once across interleavings (assumes `BPF_NOEXIST` atomicity, a kernel hash-map guarantee, and that the map never fills up) + tested + covered |
 | seccomp classic-BPF filter | A `sock_filter[]` syscall filter that denies by syscall number and argument | proved (attack denied, normal allowed) over every path |
 
 The two proven BPF patterns and the mechanism-independent pattern proofs live in

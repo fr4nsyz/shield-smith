@@ -1,14 +1,18 @@
 //! Build-VM half of the check pipeline.
 //!
+//! shieldsmith compile <case dir> <work dir>
+//!     generate the shield from the case's specification; writes shield.bpf.c, model.json
 //! shieldsmith prepare <case dir> <shield.bpf.c> <work dir>
-//!     compile the shield, run the z3 logic check and the call-graph coverage check;
-//!     writes compile.json, z3.json, coverage.json
+//!     compile the shield, check the specification, compare the bytecode with it, run the
+//!     z3 logic check and the call-graph coverage check; writes one JSON file per step
 //! shieldsmith report <case dir> <work dir>
-//!     combine compile.json, z3.json and vm.json (written by the host driver) with
+//!     combine those files and vm.json (written by the host driver) with
 //!     the case's expectations; writes report.json, summary.txt, feedback.txt, status
 //! shieldsmith prompt <case dir>                 writer prompt
 //! shieldsmith spec-prompt <case dir>            spec-author prompt, with candidate hooks
 //! shieldsmith spec-check <case dir> <work dir>  validate work/spec.json
+
+mod spec;
 
 use serde_json::{Value, json};
 use std::fs;
@@ -16,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo() -> PathBuf {
-    std::env::current_exe().unwrap().ancestors().nth(3).unwrap().to_path_buf()
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf()
 }
 
 fn read_json(p: &Path) -> Value {
@@ -37,23 +41,67 @@ fn sections(src: &str) -> Vec<String> {
     src.split("SEC(\"").skip(1).filter_map(|s| s.split('"').next()).map(String::from).collect()
 }
 
+fn include_dir() -> PathBuf {
+    repo().join("third_party/shirudo/upatches/kernel-cve")
+}
+
+fn clang(src: &Path, obj: &Path) -> std::process::Output {
+    Command::new("clang")
+        .args(["-O2", "-g", "-w", "-target", "bpf", "-D__TARGET_ARCH_arm64", "-I"])
+        .arg(include_dir())
+        .arg("-I")
+        .arg(repo().join("third_party/shirudo/vendor/libbpf"))
+        .arg("-c").arg(src).arg("-o").arg(obj)
+        .output()
+        .expect("clang")
+}
+
+fn file_hash(p: &Path) -> Value {
+    fs::read(p).map(|d| json!(ir::sha256::hex(&d))).unwrap_or(Value::Null)
+}
+
+fn tool_version(cmd: &str) -> Value {
+    Command::new(cmd).arg("--version").output().ok()
+        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines().next().map(|l| json!(l))).unwrap_or(Value::Null)
+}
+
+fn compile(case_dir: &Path, work: &Path) -> bool {
+    fs::create_dir_all(work).unwrap();
+    let case = read_json(&case_dir.join("case.json"));
+    let raw = case["ir"].as_str().map(|p| read_json(&repo().join(p))).unwrap_or(Value::Null);
+    match ir::Spec::parse(&raw) {
+        Ok(s) => {
+            write(&work.join("shield.bpf.c"), &s.to_c());
+            write(&work.join("model.json"), &serde_json::to_string_pretty(&s.to_model()).unwrap());
+            true
+        }
+        Err(p) => {
+            eprintln!("the specification is not valid:\n{}", p.join("\n"));
+            false
+        }
+    }
+}
+
+fn logic(obj: &Path, src: &str, model: &Value) -> Value {
+    let hook = model["hook"].as_str().unwrap_or("");
+    if !sections(src).iter().any(|s| s == hook) {
+        return json!({"status": "unchecked", "detail": format!("shield has no {hook} program, the only hook the spec describes")});
+    }
+    match checker::verify(obj.to_str().unwrap(), model, include_dir().to_str().unwrap()) {
+        Ok(r) => json!({"status": "ran", "report": r}),
+        Err(e) => json!({"status": "unchecked", "detail": format!("checker does not support this program: {e}")}),
+    }
+}
+
 fn prepare(case_dir: &Path, shield: &Path, work: &Path) {
     fs::create_dir_all(work).unwrap();
     let case = read_json(&case_dir.join("case.json"));
     let root = repo();
-    let inc = root.join("third_party/shirudo/upatches/kernel-cve");
     let obj = work.join("shield.o");
     if shield != work.join("shield.bpf.c") {
         fs::copy(shield, work.join("shield.bpf.c")).unwrap();
     }
-    let o = Command::new("clang")
-        .args(["-O2", "-g", "-w", "-target", "bpf", "-D__TARGET_ARCH_arm64", "-I"])
-        .arg(&inc)
-        .arg("-I")
-        .arg(root.join("third_party/shirudo/vendor/libbpf"))
-        .arg("-c").arg(shield).arg("-o").arg(&obj)
-        .output()
-        .expect("clang");
+    let o = clang(shield, &obj);
     let ok = o.status.success();
     write(&work.join("compile.json"), &json!({"ok": ok, "log": tail(&String::from_utf8_lossy(&o.stderr), 30)}).to_string());
 
@@ -66,24 +114,41 @@ fn prepare(case_dir: &Path, shield: &Path, work: &Path) {
     write(&work.join("test-vm"), case["test_vm"].as_str().unwrap_or(""));
 
     let src = fs::read_to_string(shield).unwrap_or_default();
-    let z3 = match case["spec"].as_str() {
-        _ if !ok => json!({"status": "skipped", "detail": "did not compile"}),
-        None => json!({"status": "unchecked", "detail": "no spec for this case"}),
-        Some(spec_rel) => {
-            let spec = read_json(&root.join(spec_rel));
-            let hook = spec["hook"].as_str().unwrap_or("");
-            if !sections(&src).iter().any(|s| s == hook) {
-                json!({"status": "unchecked", "detail": format!("shield has no {hook} program, the only hook the spec describes")})
-            } else {
-                match checker::verify(obj.to_str().unwrap(), &spec, inc.to_str().unwrap()) {
-                    Ok(r) => json!({"status": "ran", "report": r, "fields": spec["fields"]}),
-                    Err(e) => json!({"status": "unchecked", "detail": format!("checker does not support this program: {e}")}),
-                }
-            }
-        }
+    let skipped = json!({"status": "skipped", "detail": "did not compile"});
+    let (parsed, sc) = match case["ir"].as_str() {
+        Some(p) => spec::check(&read_json(&root.join(p)), &case["cve"]),
+        None => (None, Value::Null),
     };
-    write(&work.join("z3.json"), &z3.to_string());
-    let cov = if ok { coverage(&case, &sections(&src)) } else { json!({"status": "skipped"}) };
+    write(&work.join("spec-check.json"), &sc.to_string());
+    let second = case["spec"].as_str().map(|p| read_json(&root.join(p)));
+    // With a typed specification, a hand-written one is a second opinion: it
+    // was not derived from the first, so it can expose a mistake in it.
+    let (main, independent) = match (&parsed, case["ir"].is_null()) {
+        (Some(s), _) => (Some(s.to_model()), second),
+        (None, true) => (second, None),
+        (None, false) => (None, second),
+    };
+    let run = |m: Option<Value>, none: &str| match m {
+        _ if !ok => skipped.clone(),
+        None => json!({"status": "unchecked", "detail": none}),
+        Some(m) => logic(&obj, &src, &m),
+    };
+    write(&work.join("z3.json"), &run(main, "no usable spec for this case").to_string());
+    write(&work.join("independent.json"), &independent.map_or(Value::Null, |m| run(Some(m), "")).to_string());
+    let tv = match &parsed {
+        Some(s) if ok => checker::translate::validate(obj.to_str().unwrap(), s, include_dir().to_str().unwrap()),
+        _ => Value::Null,
+    };
+    write(&work.join("translation.json"), &tv.to_string());
+    let generated = parsed.as_ref().is_some_and(|s| s.to_c() == src);
+    write(&work.join("artifacts.json"), &json!({
+        "shield_source_sha256": file_hash(shield), "shield_object_sha256": if ok { file_hash(&obj) } else { Value::Null },
+        "shield_origin": if generated { "generated from the specification" } else { "supplied source, not generated here" },
+        "vmlinux_h_sha256": file_hash(&include_dir().join("vmlinux.h")),
+        "clang": tool_version("clang"), "z3": tool_version("z3"),
+    }).to_string());
+    let accepted = spec::accepted_routes(&case, sc["sha256"].as_str());
+    let cov = if ok { coverage(&case, &sections(&src), &accepted) } else { json!({"status": "skipped"}) };
     write(&work.join("coverage.json"), &cov.to_string());
 }
 
@@ -99,7 +164,7 @@ fn targets(case: &Value) -> Vec<(String, String)> {
     if manual.is_empty() { kgraph::diff_targets(&case_input(case).1) } else { manual }
 }
 
-fn coverage(case: &Value, secs: &[String]) -> Value {
+fn coverage(case: &Value, secs: &[String], accepted: &[(String, String)]) -> Value {
     // Automatic coverage is sound only when the bug sits at a chokepoint reached by a dedicated
     // syscall path. For a multiplexed-syscall sink (setsockopt, ioctl: one syscall, many operations
     // behind an optname/cmd switch, plus kernel-internal callers) the call graph reports every caller
@@ -113,10 +178,13 @@ fn coverage(case: &Value, secs: &[String]) -> Value {
         return json!({"status": "unchecked", "detail": format!("no kernel call graph at {} (run pipeline/kernels/callgraph.sh)", dir.display())});
     }
     let g = kgraph::graph::Graph::load(&dir);
-    let accepted: Vec<(String, String)> = case["coverage"]["accepted"].as_array().into_iter().flatten()
-        .filter_map(|a| Some((a["route"].as_str()?.to_string(), a["reason"].as_str()?.to_string()))).collect();
-    kgraph::coverage(&g, &targets(case), secs, &accepted)
+    kgraph::coverage(&g, &targets(case), secs, accepted)
 }
+
+const LOAD: &str = "load (kernel verifier + attach)";
+const UNLOAD: &str = "runtime: unload restores normal behavior";
+const BAD_LOAD: &str = "runtime: rejected load leaves the system working";
+const COVERAGE: &str = "coverage (kernel call graph)";
 
 struct Check {
     name: String,
@@ -128,31 +196,27 @@ fn ck(name: impl Into<String>, status: &'static str, detail: impl Into<String>) 
     Check { name: name.into(), status, detail: detail.into() }
 }
 
-/// Field values from a z3 get-value model, e.g. "((family #x000a) ...)".
-fn model_fields(model: &str, fields: &Value) -> String {
-    let mut out = vec![];
-    if let Some(f) = fields.as_object() {
-        for name in f.keys() {
-            let pat = format!("({name} ");
-            if let Some(i) = model.find(&pat) {
-                let v: String = model[i + pat.len()..].chars().take_while(|c| *c != ')').collect();
-                out.push(format!("{name}={}", v.trim()));
-            }
-        }
-    }
-    out.join(", ")
+/// A z3 get-value model as "family=#x000a, ...".
+fn model_text(model: &str) -> String {
+    model.lines().filter_map(|l| {
+        let (n, v) = l.trim().trim_start_matches('(').trim_end_matches(')').split_once(' ')?;
+        Some(format!("{n}={}", v.trim()))
+    }).collect::<Vec<_>>().join(", ")
 }
 
-fn z3_checks(z3: &Value) -> Vec<Check> {
+fn z3_checks(z3: &Value, label: &str) -> Vec<Check> {
     match z3["status"].as_str() {
         Some("ran") => {}
         Some("skipped") | None => return vec![],
-        Some(_) => return vec![ck("logic (z3)", "unchecked", z3["detail"].as_str().unwrap_or(""))],
+        Some(_) => return vec![ck(label, "unchecked", z3["detail"].as_str().unwrap_or(""))],
     }
     let what = |o: &str| match o {
         "attack_denied" => "every attack input is denied",
         "benign_allowed" => "every normal input is allowed",
         "ret_valid" => "the return value is always 0 or a valid -errno",
+        "attack_sat" => "some input is an attack",
+        "benign_sat" => "some input is normal use",
+        "attack_benign_disjoint" => "no input is both attack and normal use",
         "deny_path_exists" => "some path denies",
         "allow_path_exists" => "some path allows",
         "pattern_lock_mutual_exclusion" => "lock pattern: two threads never both enter (assumes BPF_NOEXIST is atomic)",
@@ -175,9 +239,9 @@ fn z3_checks(z3: &Value) -> Vec<Check> {
             _ => ("unchecked", format!("z3 gave no answer: {}", what(o))),
         };
         if let Some(m) = r["cex"]["model"].as_str() {
-            detail += &format!("; counterexample: {}", model_fields(m, &z3["fields"]));
+            detail += &format!("; counterexample: {}", model_text(m));
         }
-        out.push(ck(format!("logic (z3): {o}"), status, detail));
+        out.push(ck(format!("{label}: {o}"), status, detail));
     }
     out
 }
@@ -191,23 +255,56 @@ fn behavior_checks(case: &Value, vm: &Value) -> Vec<Check> {
     if vm.is_null() {
         return vec![ck("behavior", "unchecked", "test VM step did not run")];
     }
-    let (base, got) = (&vm["baseline"], &vm["shielded"]);
-    if let Some(e) = got["_error"].as_str().filter(|e| !e.is_empty()) {
-        return vec![ck("behavior", "failed", format!("test harness error: {e}"))];
+    if vm["load"]["ok"] != true {
+        return vec![];
     }
-    let attack: Vec<&str> = case["attack"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
-    let kernel = vm["kernel"].as_str().unwrap_or("?");
-    expect.iter().map(|(name, want)| {
-        let g = &got[name];
-        if g != want {
-            ck(format!("behavior: {name}"), "failed", format!("expected {want} with the shield loaded, got {g}"))
-        } else if attack.contains(&name.as_str()) && &base[name] == want {
-            ck(format!("behavior: {name}"), "not observable",
-               format!("kernel {kernel} already gives {want} without the shield (fix present); needs an unpatched kernel"))
-        } else {
-            ck(format!("behavior: {name}"), "passed", format!("{want}"))
+    for phase in ["baseline", "shielded"] {
+        if let Some(e) = vm[phase]["_error"].as_str() {
+            return vec![ck("behavior", if phase == "shielded" { "failed" } else { "unchecked" }, format!("test harness error, {phase}: {e}"))];
         }
+    }
+    expect.keys().map(|name| {
+        let (status, detail) = behavior_status(case, vm, name);
+        ck(format!("behavior: {name}"), status, detail)
     }).collect()
+}
+
+/// One behavior test. A pass needs the unshielded run to show the opposite for
+/// an attack, and the same for normal use; otherwise the shield proved nothing.
+fn behavior_status(case: &Value, vm: &Value, name: &str) -> (&'static str, String) {
+    let (want, base, got) = (&case["expect"][name], &vm["baseline"][name], &vm["shielded"][name]);
+    let kernel = vm["kernel"].as_str().unwrap_or("?");
+    let attack = case["attack"].as_array().into_iter().flatten().any(|a| a == name);
+    if want.is_null() || got.is_null() {
+        ("unchecked", format!("no result for {name}"))
+    } else if got != want {
+        ("failed", format!("expected {want} with the shield loaded, got {got}"))
+    } else if attack && base == want {
+        ("not observable", format!("kernel {kernel} already gives {want} without the shield (fix present); needs an unpatched kernel"))
+    } else if attack && base.as_str().is_none_or(|b| b.starts_with("error")) {
+        ("not observable", format!("the attack did not work without the shield either ({base} on kernel {kernel})"))
+    } else if !attack && base != want {
+        ("not observable", format!("this normal use gives {base} on kernel {kernel} even without the shield"))
+    } else {
+        ("passed", format!("{base} without the shield, {got} with it"))
+    }
+}
+
+fn runtime_checks(vm: &Value) -> Vec<Check> {
+    let same = !vm["after"].is_null() && vm["after"]["_error"].is_null() && vm["after"] == vm["baseline"];
+    let one = |name: &str, step: &Value, done: &str| {
+        let left = step["leftover"].as_array().map(|l| l.len());
+        if step["ok"].is_null() || step["leftover"].is_null() || vm["after"].is_null() || vm["baseline"]["_error"].is_string() {
+            ck(name, "unchecked", "not run, or there is no test to compare with")
+        } else if step["ok"] != true || left != Some(0) {
+            ck(name, "failed", format!("{done}: {}; programs left behind: {}", step["ok"], step["leftover"]))
+        } else if !same {
+            ck(name, "failed", format!("tests differ from before the shield was loaded: {} then, {} now", vm["baseline"], vm["after"]))
+        } else {
+            ck(name, "passed", "no program left behind; tests give the same results as before")
+        }
+    };
+    vec![one(UNLOAD, &vm["unload"], "unloaded"), one(BAD_LOAD, &vm["bad_load"], "invalid program refused")]
 }
 
 fn names(v: &Value, key: &str) -> String {
@@ -231,7 +328,7 @@ fn path_text(p: &Value) -> String {
 }
 
 fn coverage_checks(cov: &Value) -> Vec<Check> {
-    let name = "coverage (kernel call graph)";
+    let name = COVERAGE;
     let tg = cov["targets"].as_array().into_iter().flatten()
         .map(|t| format!("{} in {}", t["function"].as_str().unwrap_or("?"), t["file"].as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ");
     let hooks = names(&cov["hooks"], "section");
@@ -270,41 +367,153 @@ fn coverage_checks(cov: &Value) -> Vec<Check> {
     }
 }
 
-fn report(case_dir: &Path, work: &Path) {
+/// Checks that, like a passed attack test, show the shield denies something it
+/// should. Every other check also passes for a shield that does nothing.
+const SHOWS_DENIAL: [&str; 2] = ["logic (z3): attack_denied", spec::TRANSLATION];
+
+/// REJECTED: some check failed. VERIFIED: every mandatory check ran and passed;
+/// a missing check counts as not passed. PARTIALLY_VERIFIED: nothing failed and
+/// the shield was shown to deny the attack. UNVERIFIED: it was not.
+fn verdict(case: &Value, checks: &[Check]) -> &'static str {
+    if checks.iter().any(|c| c.status == "failed") {
+        return "REJECTED";
+    }
+    let passed = |n: &str| checks.iter().any(|c| c.name == n && c.status == "passed");
+    let attack: Vec<&str> = case["attack"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
+    let expect: Vec<&str> = case["expect"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+    let tests_attack_and_normal = expect.iter().any(|e| attack.contains(e)) && expect.iter().any(|e| !attack.contains(e));
+    if tests_attack_and_normal
+        && checks.iter().all(|c| c.status == "passed")
+        && MANDATORY.iter().all(|n| passed(n))
+        && expect.iter().chain(&attack).all(|t| passed(&format!("behavior: {t}")))
+    {
+        "VERIFIED"
+    } else if SHOWS_DENIAL.iter().any(|n| passed(n)) || attack.iter().any(|t| passed(&format!("behavior: {t}"))) {
+        "PARTIALLY_VERIFIED"
+    } else {
+        "UNVERIFIED"
+    }
+}
+
+const MANDATORY: [&str; 21] = [
+    "compile", LOAD, UNLOAD, BAD_LOAD, COVERAGE,
+    spec::STRUCTURE, spec::EVIDENCE, spec::CONSISTENCY, spec::PATHS, spec::ASSUMPTIONS, spec::REVIEW, spec::MODEL, spec::TRANSLATION,
+    "logic (z3): attack_denied", "logic (z3): benign_allowed", "logic (z3): ret_valid",
+    "logic (z3): attack_sat", "logic (z3): benign_sat", "logic (z3): attack_benign_disjoint",
+    // The only check that can contradict a specification its reviewer got wrong too.
+    "independent spec (z3): attack_denied", "independent spec (z3): benign_allowed",
+];
+
+/// What was and was not established, one claim at a time.
+fn claims(checks: &[Check]) -> Value {
+    let group = |names: &[&str], scope: &str| {
+        let c: Vec<&Check> = checks.iter().filter(|c| names.iter().any(|n| c.name.starts_with(n))).collect();
+        let status = if c.iter().any(|c| c.status == "failed") {
+            "failed"
+        } else if c.is_empty() || c.iter().all(|c| c.status == "unchecked") {
+            "not established"
+        } else if c.iter().all(|c| c.status == "passed") {
+            "established"
+        } else {
+            "partly established"
+        };
+        json!({"status": status, "scope": scope, "checks": c.iter().map(|c| c.name.clone()).collect::<Vec<_>>()})
+    };
+    json!({
+        "specification_is_right": group(&["specification: ", "independent spec"],
+            "Established means well formed, internally consistent, citing real source, agreeing with any second specification, and accepted by a named reviewer. No tool proves it describes the vulnerability."),
+        "formal_model_matches_specification": group(&[spec::MODEL],
+            "The solver input is generated deterministically and compared with a separate evaluator on sampled inputs, not on all inputs."),
+        "bytecode_matches_specification": group(&["translation: "],
+            "For all inputs and all field offsets. libbpf applying the relocations, the kernel verifier's rewrites and the JIT are not covered."),
+        "solver_results": group(&["logic (z3)"],
+            "Holds for every input the formal model can express. Says nothing about inputs or routes the specification leaves out."),
+        "runtime_results": group(&["behavior", "runtime: ", "load "],
+            "Observed on one kernel with the listed tests. Evidence, not proof."),
+        "all_attack_paths_known": {"status": "not established",
+            "scope": "Never established. The call graph has unresolved indirect calls, and undeclared paths may exist.",
+            "checks": checks.iter().filter(|c| c.name == COVERAGE || c.name == spec::PATHS).map(|c| c.name.clone()).collect::<Vec<_>>()},
+    })
+}
+
+fn report(case_dir: &Path, work: &Path) -> &'static str {
     let case = read_json(&case_dir.join("case.json"));
-    let compile = read_json(&work.join("compile.json"));
-    let vm = read_json(&work.join("vm.json"));
+    let load = |n: &str| read_json(&work.join(n));
+    let artifacts = load("artifacts.json");
+    let (compile, ran, sc, z3, second, tv, cov) = (load("compile.json"), load("vm.json"), load("spec-check.json"), load("z3.json"),
+        load("independent.json"), load("translation.json"), load("coverage.json"));
+    let tested = &ran["environment"]["shield_object_sha256"];
+    let same_object = tested.is_string() && *tested == artifacts["shield_object_sha256"];
+    let vm = if same_object { ran.clone() } else { Value::Null };
     let mut checks = vec![];
     if compile["ok"].as_bool() != Some(true) {
         checks.push(ck("compile", "failed", compile["log"].as_str().unwrap_or("")));
     } else {
         checks.push(ck("compile", "passed", ""));
-        if vm["load"]["ok"].as_bool() == Some(true) {
-            checks.push(ck("load (kernel verifier + attach)", "passed", format!("kernel {}", vm["kernel"].as_str().unwrap_or("?"))));
-            checks.extend(behavior_checks(&case, &vm));
-        } else {
-            checks.push(ck("load (kernel verifier + attach)", "failed", vm["load"]["log"].as_str().unwrap_or("test VM step did not run")));
+        checks.push(match vm["load"]["ok"].as_bool() {
+            Some(true) => ck(LOAD, "passed", format!("kernel {}", vm["kernel"].as_str().unwrap_or("?"))),
+            Some(false) => ck(LOAD, "failed", vm["load"]["log"].as_str().unwrap_or("")),
+            None if !ran.is_null() => ck(LOAD, "unchecked", "the VM results are for a different object than the one checked here, so they do not count"),
+            None => ck(LOAD, "unchecked", "test VM step did not run"),
+        });
+        checks.extend(behavior_checks(&case, &vm));
+        checks.extend(runtime_checks(&vm));
+        checks.extend(z3_checks(&z3, "logic (z3)"));
+        checks.extend(z3_checks(&second, "independent spec (z3)"));
+        if second.is_null() && !sc.is_null() {
+            checks.push(ck("independent spec (z3)", "unchecked", "this case has no second, separately written specification (spec)"));
         }
-        checks.extend(z3_checks(&read_json(&work.join("z3.json"))));
     }
-    checks.extend(coverage_checks(&read_json(&work.join("coverage.json"))));
-    if case["spec_reviewed"] == false {
-        for c in checks.iter_mut().filter(|c| c.name.starts_with("logic (z3)")) {
-            c.name += " [spec drafted by AI, not reviewed]";
-        }
-    }
+    let paths = spec::path_status(&case, &sc, &vm);
+    let assumed = spec::assumptions(&case, &sc, &[&z3["report"], &second["report"]]);
+    checks.extend(spec::checks(&case, &sc, &paths, &assumed, &tv));
+    checks.extend(coverage_checks(&cov));
 
     let failed: Vec<&Check> = checks.iter().filter(|c| c.status == "failed").collect();
-    let summary: String = checks.iter().map(|c| format!("{:>15}  {}\n", c.status, c.name)).collect();
+    let verdict = verdict(&case, &checks);
+    let mut summary: String = checks.iter().map(|c| format!("{:>15}  {}\n", c.status, c.name)).collect();
+    if sc["denies_more_than_attacks_and_permitted_uses"] == "yes" {
+        summary += "note: the rule denies some calls that are neither an attack nor a declared permitted use\n";
+    }
+    summary += &format!("verdict: {verdict}\n");
     let feedback: String = failed.iter().map(|c| format!("FAILED: {}\n{}\n\n", c.name, c.detail)).collect();
     let mut sig: Vec<&str> = failed.iter().map(|c| c.name.as_str()).collect();
     sig.sort();
     write(&work.join("summary.txt"), &summary);
     write(&work.join("feedback.txt"), &feedback);
-    write(&work.join("status"), &format!("{}\n{}\n", if failed.is_empty() { "pass" } else { "fail" }, sig.join("|")));
+    write(&work.join("status"), &format!("{verdict}\n{}\n", sig.join("|")));
     let arr: Vec<Value> = checks.iter().map(|c| json!({"check": c.name, "status": c.status, "detail": c.detail})).collect();
-    write(&work.join("report.json"), &serde_json::to_string_pretty(&json!({"cve": case["cve"], "checks": arr})).unwrap());
+    let mut reasons: Vec<Value> = checks.iter().filter(|c| c.status != "passed")
+        .map(|c| json!({"check": c.name, "kind": if c.status == "failed" { "failed" } else { "incomplete" }, "detail": c.detail})).collect();
+    reasons.extend(MANDATORY.iter().filter(|m| !checks.iter().any(|c| c.name == **m))
+        .map(|m| json!({"check": m, "kind": "incomplete", "detail": "did not run"})));
+    let mut unsupported = tv["unsupported"].as_array().cloned().unwrap_or_default();
+    unsupported.extend([&z3, &second].iter().filter(|z| z["status"] == "unchecked").map(|z| z["detail"].clone()));
+    let report = json!({
+        "report_version": 2,
+        "cve": case["cve"],
+        "verdict": verdict,
+        "reasons_not_verified": reasons,
+        "claims": claims(&checks),
+        "affected": sc["spec"]["affected"],
+        "specification": {"schema_version": sc["schema_version"], "sha256": sc["sha256"], "review": case["review"], "evidence": sc["evidence"],
+            "consistency": sc["consistency"], "problems": sc["problems"], "invariants": sc["spec"]["invariants"]},
+        "formal_model": {"version": sc["schema_version"], "sha256": sc["model_sha256"], "agreement": sc["model_agreement"]},
+        "artifacts": artifacts,
+        "translation": tv,
+        "solver": z3["report"]["results"],
+        "independent_spec": second["report"]["results"],
+        "attack_paths": paths,
+        "coverage": {"status": cov["status"], "graph": cov["graph"], "exhaustive": false,
+            "limitations": sc["spec"]["limitations"], "denies_more_than_attacks_and_permitted_uses": sc["denies_more_than_attacks_and_permitted_uses"]},
+        "assumptions": assumed,
+        "unsupported_constructs": unsupported,
+        "runtime": ran,
+        "checks": arr,
+    });
+    write(&work.join("report.json"), &serde_json::to_string_pretty(&report).unwrap());
     print!("{summary}");
+    verdict
 }
 
 const TASK: &str = "You are writing a runtime mitigation (\"shield\") for a Linux kernel vulnerability. Work only from the text in this message. Do not use any tools: do not read or write files, search, browse, or run commands. Answer from your own knowledge plus the text below.
@@ -343,8 +552,15 @@ fn prompt(case_dir: &Path) {
     println!("{TASK}\n\nCVE ID: {}\n\nCVE description:\n{desc}\n\nFix commit diff:\n{diff}", case["cve"].as_str().unwrap_or("?"));
 }
 
-/// LSM hook name -> parameters (type, name), from the kernel's lsm_hook_defs.h.
-fn lsm_hooks() -> Vec<(String, Vec<(String, String)>)> {
+struct Hook {
+    name: String,
+    ret: String,
+    /// (type, name)
+    params: Vec<(String, String)>,
+}
+
+/// Every LSM hook in the kernel's lsm_hook_defs.h.
+fn lsm_hooks() -> Vec<Hook> {
     let src = fs::read_to_string(repo().join("third_party/linux-v7.2/include/linux/lsm_hook_defs.h")).unwrap_or_default();
     let mut out = vec![];
     for part in src.split("LSM_HOOK(").skip(1) {
@@ -371,7 +587,7 @@ fn lsm_hooks() -> Vec<(String, Vec<(String, String)>)> {
             let name: String = p.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
             (p[..p.len() - name.len()].trim().to_string(), name)
         }).collect();
-        out.push((items[2].clone(), params));
+        out.push(Hook { name: items[2].clone(), ret: items[0].clone(), params });
     }
     out
 }
@@ -380,40 +596,33 @@ fn signature(params: &[(String, String)]) -> String {
     params.iter().map(|(t, n)| if t.ends_with('*') { format!("{t}{n}") } else { format!("{t} {n}") }).collect::<Vec<_>>().join(", ")
 }
 
-const SPEC_TASK: &str = "You are writing a formal specification of what an exploit attempt for a Linux kernel vulnerability looks like at one BPF LSM hook. An independent tool (an SMT solver over the compiled BPF bytecode) will use it to check shields that other people write: every input the spec calls an attack must be denied, every input it calls benign must be allowed. Work only from the text in this message. Do not use any tools: do not read or write files, search, browse, or run commands.
+const SPEC_TASK: &str = "You are writing a security specification for a temporary mitigation of a Linux kernel vulnerability: which calls at one BPF LSM hook must be denied. Tools compile it, without further judgement, into the mitigation and into a formal model, so a mistake in it becomes a mistake in both. Say what you do not know instead of guessing. Work only from the text in this message. Do not use any tools: do not read or write files, search, browse, or run commands.
 
-The spec is JSON with these keys:
-- \"cve\": the CVE ID.
-- \"hook\": \"lsm/<hook name>\", one of the candidate hooks listed below.
-- \"args\": names for the hook's parameters, in order, one per parameter.
-- \"nonnull\": the pointer parameters the kernel never passes as NULL to this hook.
-- \"fields\": map from a field name to a read chain. A chain starts with a parameter name, followed by hops [struct, member, size in bytes]: each hop reads `size` bytes at offsetof(struct, member) from the current pointer. Every hop but the last must read a pointer (size 8). member may be a dotted path into nested members (e.g. \"__sk_common.skc_family\"); struct and member names are from the kernel's BTF (vmlinux.h). Bitfields cannot be read. A chain of only [parameter] is the parameter's value as a 64-bit bit-vector.
-- \"attack\": an SMT-LIB2 Boolean expression over the field names (each field is a bit-vector of 8*size bits, little-endian load) that is true for every hook input through which the vulnerability can be triggered. Over-approximate: include every variant that reaches the vulnerable code (other protocols, families, flags, or types that reach the same code), not just the one in the public exploit. A shield that misses an input inside `attack` is a failed shield.
-- \"benign\": an SMT-LIB2 Boolean expression for inputs that legitimate use needs, which a shield must allow. It must not overlap `attack`. Make it as large as safety allows: a shield that blocks a benign input is over-blocking. Inputs in neither set are left to the shield author.
-- \"notes\": two to five sentences: what makes an input an attack, which kernel code paths you traced from the diff (file and function), and anything the spec cannot express.
+The specification is one JSON object. Every key in the example below is required and no others are accepted.
+- \"hook\": one of the candidate hooks below, without \"lsm/\". \"args\" names all of its parameters in order, each \"pointer\" or \"scalar\".
+- \"state\": the values the rule reads. \"type\" is u8, u16, u32, u64, s32 or ptr and must match the size of the kernel field. \"from\" is a parameter followed by [struct, member] hops (every hop but the last must be a pointer; member may be a dotted path), or only [parameter] for a scalar parameter, or {\"current\": \"uid\"} for the caller's uid (u32).
+- \"predicates\": named conditions. \"expr\" compares a state value with a typed constant or another state value of the same type: eq, ne, lt, le, gt, ge, any_bits (a & b != 0), no_bits (a & b == 0), combined with and, or, not. ptr allows only eq and ne with {\"ptr\": 0}. Each needs evidence.
+- \"attack\", \"deny.when\", \"permit[].when\": combine [\"pred\", id] with and, or, not. \"attack\" is every input that can trigger the bug: include every protocol, family, flag or type that reaches the same code, not just the one in the CVE text. \"deny.when\" must cover all of \"attack\". \"permit\" lists legitimate uses that must keep working, as large as safety allows.
+- \"deny.errno\": EPERM, EACCES or EBUSY. \"deny.on_read_failure\": \"deny\" or \"allow\".
+- \"invariants\": what stays true while the mitigation is loaded, and which predicates of deny.when enforce it.
+- \"attack_paths\": every route to the bug you can identify, with mitigation \"deny_rule\", \"none\" (known and not stopped) or \"unknown\". List what you did not look at as an \"unknown\" path.
+- \"assumptions\": \"critical\": true if the mitigation fails when it is false.
+- \"evidence\": an exact quote from Linux v7.2 with file, function (null outside functions) and line numbers. A tool checks that the quote is there. If you do not know a line number, use [1, 1]; the tool will report the real one.
+- An unknown value for \"affected.versions\", \"affected.configs\" or \"privileges\" is written {\"unknown\": \"why\"}.
 
-Example, for a different vulnerability (CVE-2026-31431, AF_ALG with MSG_SPLICE_PAGES):
+The format cannot express maps, locks, races, strings, bitfields or capabilities. If the vulnerability needs one of those, reply without a JSON block and say so.
+
+Example, for a different vulnerability:
 ```json
-{
- \"cve\": \"CVE-2026-31431\",
- \"hook\": \"lsm/socket_sendmsg\",
- \"args\": [\"sock\", \"msg\", \"size\"],
- \"nonnull\": [\"sock\", \"msg\"],
- \"fields\": {
-  \"family\": [\"sock\", [\"socket\", \"sk\", 8], [\"sock\", \"__sk_common.skc_family\", 2]],
-  \"flags\": [\"msg\", [\"msghdr\", \"msg_flags\", 4]]
- },
- \"attack\": \"(and (= family #x0026) (distinct (bvand flags #x08000000) #x00000000))\",
- \"benign\": \"(not (and (= family #x0026) (distinct (bvand flags #x08000000) #x00000000)))\",
- \"notes\": \"...\"
-}
-```
+EXAMPLE```
 
 Reply with:
-1. The spec in one ```json code block.
-2. Up to 6 short bullets: which hook you chose and why, and what the spec cannot express.";
+1. The specification in one ```json code block.
+2. Up to 6 short bullets: which hook you chose and why, and what the specification cannot express.";
 
-/// Spec-author prompt: task, candidate hooks ranked by call-graph coverage, CVE text and diff.
+const SPEC_EXAMPLE: &str = include_str!("spec_example.json");
+
+/// Spec-author prompt: task, candidate hooks ranked by call-graph coverage, source, CVE text and diff.
 fn spec_prompt(case_dir: &Path) {
     let case = read_json(&case_dir.join("case.json"));
     let (desc, diff) = case_input(&case);
@@ -424,7 +633,7 @@ fn spec_prompt(case_dir: &Path) {
         let g = kgraph::graph::Graph::load(&dir);
         for c in kgraph::hook_candidates(&g, &targets(&case), 10) {
             let h = c["hook"].as_str().unwrap_or("");
-            let sig = hooks.iter().find(|x| x.0 == h).map(|x| signature(&x.1)).unwrap_or_default();
+            let sig = hooks.iter().find(|x| x.name == h).map(|x| signature(&x.params)).unwrap_or_default();
             let skip = c["bypass_syscalls"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).take(5).collect::<Vec<_>>().join(", ");
             cands += &format!("- lsm/{h}({sig}): {} of the {} syscalls that reach the patched code can get there without running this hook{}\n",
                               c["syscalls_without_hook"], c["syscalls_reaching_target"], if skip.is_empty() { String::new() } else { format!(" (e.g. {skip})") });
@@ -433,117 +642,355 @@ fn spec_prompt(case_dir: &Path) {
     if cands.is_empty() {
         cands = "(no call graph available: choose any LSM hook)\n".into();
     }
-    let tg: Vec<String> = targets(&case).iter().map(|(f, n)| format!("{n} ({f})")).collect();
-    println!("{SPEC_TASK}\n\nCandidate hooks, from a call graph of Linux v7.2 built with Ubuntu's config. The patched functions are: {}. For each hook: how many syscalls can reach the patched code without passing through it:\n{cands}\nCVE ID: {}\n\nCVE description:\n{desc}\n\nFix commit diff:\n{diff}",
-             tg.join(", "), case["cve"].as_str().unwrap_or("?"));
+    let tg = targets(&case);
+    let names: Vec<String> = tg.iter().map(|(f, n)| format!("{n} ({f})")).collect();
+    let source: String = tg.iter().filter_map(|(f, n)| Some(format!("{f}:\n{}\n", ir::evidence::function_text(&spec::kernel_tree(), f, n)?))).collect();
+    println!("{}\n\nCandidate hooks, from a call graph of Linux v7.2 built with Ubuntu's config. The patched functions are: {}. For each hook: how many syscalls can reach the patched code without passing through it:\n{cands}\nCVE ID: {}\n\nCVE description:\n{desc}\n\nFix commit diff:\n{diff}\n\nThe patched functions in Linux v7.2, with line numbers (this tree may already contain the fix):\n{source}",
+             SPEC_TASK.replace("EXAMPLE", SPEC_EXAMPLE), names.join(", "), case["cve"].as_str().unwrap_or("?"));
 }
 
-/// Validate work/spec.json: hook and arguments exist, fields resolve, attack and benign are
-/// well-formed, satisfiable and disjoint. Writes validation.json, feedback.txt, status.
+/// Validate work/spec.json, a drafted specification. Writes validation.json, feedback.txt, status.
 fn spec_check(case_dir: &Path, work: &Path) {
     let case = read_json(&case_dir.join("case.json"));
-    let spec = read_json(&work.join("spec.json"));
-    let mut problems: Vec<String> = vec![];
-    let mut z3r = Value::Null;
+    let raw = read_json(&work.join("spec.json"));
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let (parsed, sc) = if raw.is_object() { spec::check(&raw, &case["cve"]) } else { (None, json!({"problems": ["the reply had no ```json block with a JSON object"]})) };
+    let mut problems: Vec<String> = list(&sc["problems"]).iter().filter_map(|p| p.as_str().map(String::from)).collect();
+    problems.extend(list(&sc["evidence"]).iter().filter(|e| e["status"] != "located").map(|e| format!("evidence {}: {}", e["id"], e["detail"].as_str().unwrap_or(""))));
+    problems.extend(list(&sc["consistency"]).iter().filter(|c| c["status"] != "passed").map(|c| format!("does not hold: {}", c["rule"].as_str().unwrap_or(""))));
     let mut cov = Value::Null;
-    if !spec.is_object() {
-        problems.push("the reply had no ```json block with a JSON object".into());
-    } else {
-        let hook = spec["hook"].as_str().unwrap_or("");
-        let args: Vec<&str> = spec["args"].as_array().into_iter().flatten().filter_map(|a| a.as_str()).collect();
-        match hook.strip_prefix("lsm/").and_then(|h| lsm_hooks().into_iter().find(|x| x.0 == h)) {
-            None => problems.push(format!("\"hook\" must be lsm/<name> of a hook in include/linux/lsm_hook_defs.h; got {hook:?}")),
-            Some((_, params)) if params.len() != args.len() => problems.push(format!(
-                "{hook} has {} parameters ({}), but \"args\" names {}", params.len(), signature(&params), args.len())),
-            _ => {}
-        }
-        for (k, ch) in spec["fields"].as_object().into_iter().flatten() {
-            if !ch[0].as_str().is_some_and(|r| args.contains(&r)) {
-                problems.push(format!("field {k} starts at {}, which is not one of args", ch[0]));
+    let mut tv = Value::Null;
+    if let Some(s) = &parsed {
+        // Compiling the generated shield checks every field name and size against the kernel's types.
+        let (src, obj) = (work.join("shield.bpf.c"), work.join("shield.o"));
+        write(&src, &s.to_c());
+        let o = clang(&src, &obj);
+        if o.status.success() {
+            tv = checker::translate::validate(obj.to_str().unwrap(), s, include_dir().to_str().unwrap());
+            if tv["status"] != "equivalent" {
+                problems.push(format!("the compiled shield could not be matched to the specification: {}", tv["status"]));
             }
+        } else {
+            let log = String::from_utf8_lossy(&o.stderr);
+            problems.extend(log.lines().filter(|l| l.contains("error:")).take(5).map(|l| format!("fields do not fit the kernel's types: {}", l.split("error:").nth(1).unwrap_or("").trim())));
         }
-        if problems.is_empty() {
-            let root = repo();
-            let inc = root.join("third_party/shirudo/upatches/kernel-cve");
-            let src = work.join("probe.bpf.c");
-            let obj = work.join("probe.o");
-            write(&src, &format!("#include \"vmlinux.h\"\n#include <bpf/bpf_helpers.h>\n#include <bpf/bpf_tracing.h>\nchar LICENSE[] SEC(\"license\") = \"GPL\";\nSEC(\"{hook}\") int BPF_PROG(probe) {{ return 0; }}\n"));
-            let o = Command::new("clang").args(["-O2", "-g", "-w", "-target", "bpf", "-D__TARGET_ARCH_arm64", "-I"]).arg(&inc)
-                .arg("-I").arg(root.join("third_party/shirudo/vendor/libbpf")).arg("-c").arg(&src).arg("-o").arg(&obj).output().expect("clang");
-            if !o.status.success() {
-                problems.push(format!("internal: probe program did not compile: {}", tail(&String::from_utf8_lossy(&o.stderr), 5)));
-            } else {
-                problems.extend(smt_syntax(&spec));
-                if problems.is_empty() {
-                    match checker::verify(obj.to_str().unwrap(), &spec, inc.to_str().unwrap()) {
-                        Err(e) => problems.push(format!("the field chains do not resolve against the kernel's types: {e}")),
-                        Ok(r) => {
-                            for x in r["results"].as_array().into_iter().flatten().filter(|x| x["assume"] == "none") {
-                                let ok = x["status"] == "ok";
-                                match x["obligation"].as_str() {
-                                    Some("attack_sat") if !ok => problems.push("attack is unsatisfiable: no input is an attack".into()),
-                                    Some("benign_sat") if !ok => problems.push("benign is unsatisfiable: no input is benign".into()),
-                                    Some("attack_benign_disjoint") if !ok => problems.push("attack and benign overlap: some input is both".into()),
-                                    _ => {}
-                                }
-                            }
-                            z3r = r;
-                        }
-                    }
-                }
-            }
-            cov = coverage(&case, &[hook.to_string()]);
-        }
+        cov = coverage(&case, &[format!("lsm/{}", s.hook)], &[]);
     }
     let feedback: String = problems.iter().map(|p| format!("- {p}\n")).collect();
-    write(&work.join("validation.json"), &serde_json::to_string_pretty(&json!({"problems": problems, "z3": z3r, "coverage": cov})).unwrap());
+    write(&work.join("validation.json"), &serde_json::to_string_pretty(&json!({"problems": problems, "specification": sc, "translation": tv, "coverage": cov})).unwrap());
     write(&work.join("feedback.txt"), &feedback);
     write(&work.join("status"), &format!("{}\n{}\n", if problems.is_empty() { "pass" } else { "fail" }, problems.join("|")));
     print!("{}", if problems.is_empty() { "spec valid\n".to_string() } else { feedback });
-}
-
-/// z3's own error messages for attack and benign, with each field declared at its width.
-fn smt_syntax(spec: &Value) -> Vec<String> {
-    // Names the checker exposes to a stateful (lock) spec: the pre-invocation
-    // map and the current thread id.
-    let mut decl = String::from(
-        "(declare-const map_present (Array (_ BitVec 64) Bool))\n\
-         (declare-const map_value (Array (_ BitVec 64) (_ BitVec 64)))\n\
-         (declare-const self_tid (_ BitVec 64))\n",
-    );
-    for (k, ch) in spec["fields"].as_object().into_iter().flatten() {
-        let a = ch.as_array().map(|a| a.as_slice()).unwrap_or(&[]);
-        let w = a.last().filter(|_| a.len() > 1).and_then(|h| h[2].as_u64()).map(|n| n * 8).unwrap_or(64);
-        decl += &format!("(declare-const {k} (_ BitVec {w}))\n");
-    }
-    let mut out = vec![];
-    for key in ["attack", "benign"] {
-        let Some(e) = spec[key].as_str() else {
-            out.push(format!("\"{key}\" is missing or not a string"));
-            continue;
-        };
-        let script = format!("{decl}(assert {e})\n(check-sat)\n");
-        let mut ch = Command::new("z3").args(["-in", "-T:20"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().expect("z3");
-        std::io::Write::write_all(&mut ch.stdin.take().unwrap(), script.as_bytes()).ok();
-        let o = String::from_utf8_lossy(&ch.wait_with_output().unwrap().stdout).into_owned();
-        if let Some(l) = o.lines().find(|l| l.contains("error")) {
-            out.push(format!("z3 rejected \"{key}\": {l}"));
-        }
-    }
-    out
 }
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("prepare") if a.len() == 5 => prepare(Path::new(&a[2]), Path::new(&a[3]), Path::new(&a[4])),
-        Some("report") if a.len() == 4 => report(Path::new(&a[2]), Path::new(&a[3])),
+        Some("compile") if a.len() == 4 => {
+            if !compile(Path::new(&a[2]), Path::new(&a[3])) {
+                std::process::exit(1);
+            }
+        }
+        Some("report") if a.len() == 4 => {
+            report(Path::new(&a[2]), Path::new(&a[3]));
+        }
         Some("prompt") if a.len() == 3 => prompt(Path::new(&a[2])),
         Some("spec-prompt") if a.len() == 3 => spec_prompt(Path::new(&a[2])),
         Some("spec-check") if a.len() == 4 => spec_check(Path::new(&a[2]), Path::new(&a[3])),
         _ => {
-            eprintln!("usage: shieldsmith prepare <case> <shield.bpf.c> <work> | report <case> <work> | prompt <case> | spec-prompt <case> | spec-check <case> <work>");
+            eprintln!("usage: shieldsmith compile <case> <work> | prepare <case> <shield.bpf.c> <work> | report <case> <work> | prompt <case> | spec-prompt <case> | spec-check <case> <work>");
             std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case() -> Value {
+        json!({"attack": ["exploit"], "expect": {"exploit": "denied", "normal": "allowed"}})
+    }
+
+    fn all_passed() -> Vec<Check> {
+        MANDATORY.iter().copied().chain(["behavior: exploit", "behavior: normal"]).map(|n| ck(n, "passed", "")).collect()
+    }
+
+    #[test]
+    fn verified_when_every_mandatory_check_passed() {
+        assert_eq!(verdict(&case(), &all_passed()), "VERIFIED");
+    }
+
+    #[test]
+    fn any_incomplete_or_missing_check_blocks_verified() {
+        for i in 0..all_passed().len() {
+            for status in ["unchecked", "not observable", "needs review"] {
+                let mut c = all_passed();
+                c[i].status = status;
+                assert_eq!(verdict(&case(), &c), "PARTIALLY_VERIFIED", "{} {status}", c[i].name);
+            }
+            let mut c = all_passed();
+            let gone = c.remove(i).name;
+            assert_eq!(verdict(&case(), &c), "PARTIALLY_VERIFIED", "{gone} missing");
+        }
+    }
+
+    #[test]
+    fn any_failure_rejects() {
+        for i in 0..all_passed().len() {
+            let mut c = all_passed();
+            c[i].status = "failed";
+            assert_eq!(verdict(&case(), &c), "REJECTED", "{}", c[i].name);
+        }
+    }
+
+    #[test]
+    fn a_good_specification_alone_says_nothing_about_the_shield() {
+        let c: Vec<Check> = all_passed().into_iter()
+            .filter(|c| c.name == "compile" || c.name == LOAD || c.name.starts_with("specification: ") || c.name == spec::MODEL).collect();
+        assert_eq!(verdict(&case(), &c), "UNVERIFIED");
+        assert_eq!(verdict(&case(), &[]), "UNVERIFIED");
+    }
+
+    #[test]
+    fn case_must_name_attack_and_normal_tests() {
+        for v in [json!([]), json!(["exploit", "normal"])] {
+            let mut k = case();
+            k["attack"] = v;
+            assert_eq!(verdict(&k, &all_passed()), "PARTIALLY_VERIFIED", "{}", k["attack"]);
+        }
+    }
+
+    #[test]
+    fn behavior_results_need_a_meaningful_baseline() {
+        let run = |base: &str, got: &str, name: &str| {
+            behavior_status(&case(), &json!({"baseline": {name: base}, "shielded": {name: got}}), name).0
+        };
+        assert_eq!(run("allowed", "denied", "exploit"), "passed");
+        assert_eq!(run("allowed", "allowed", "exploit"), "failed");
+        assert_eq!(run("denied", "denied", "exploit"), "not observable");
+        assert_eq!(run("error:93", "denied", "exploit"), "not observable");
+        assert_eq!(run("allowed", "allowed", "normal"), "passed");
+        assert_eq!(run("allowed", "denied", "normal"), "failed");
+        assert_eq!(run("error:93", "allowed", "normal"), "not observable");
+    }
+
+    #[test]
+    fn the_example_shown_to_authors_is_valid() {
+        let raw: Value = serde_json::from_str(SPEC_EXAMPLE).unwrap();
+        if let Err(p) = ir::Spec::parse(&raw) {
+            panic!("{}", p.join("\n"));
+        }
+    }
+
+    /// The real CVE-2026-53362 case with a passing VM run, an accepted review
+    /// and a passing coverage result filled in, so that only what a test
+    /// changes can keep the shield from VERIFIED. Needs third_party and clang.
+    const ACCEPTED: [&str; 3] = ["only_two_senders", "memory_stable", "pointers_nonnull"];
+
+    struct Bench {
+        dir: PathBuf,
+        spec: Value,
+        case: Value,
+        vm: Value,
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Option<Bench> {
+            if !include_dir().join("vmlinux.h").exists() || !spec::kernel_tree().join("Makefile").exists() {
+                eprintln!("skipped: needs third_party (scripts/setup.sh)");
+                return None;
+            }
+            let dir = std::env::temp_dir().join(format!("shieldsmith-bench-{}-{name}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            let from = repo().join("pipeline/cases/cve-2026-53362");
+            let spec = read_json(&from.join("ir.json"));
+            let mut case = read_json(&from.join("case.json"));
+            case["ir"] = json!(dir.join("ir.json"));
+            // The result is replaced below; loading the kernel call graph once per test exhausts memory.
+            case["coverage"]["automatic"] = json!(false);
+            let base = json!({"udp6_send": "allowed", "udp6_splice_more": "allowed", "l2tp6_splice_more": "allowed", "tcp6_splice": "allowed"});
+            let step = json!({"ok": true, "leftover": []});
+            let vm = json!({"kernel": "test", "load": {"ok": true, "log": ""}, "baseline": base, "shielded": case["expect"],
+                            "unload": step, "bad_load": step, "after": base});
+            Some(Bench { dir, spec, case, vm })
+        }
+
+        /// Prepares and reports, with `edit` applied to the generated C.
+        fn verdict(&mut self, edit: impl Fn(String) -> String) -> (&'static str, Value) {
+            write(&self.dir.join("ir.json"), &self.spec.to_string());
+            if self.case["review"].is_null() {
+                let hash = ir::Spec::parse(&self.spec).map(|s| s.hash()).unwrap_or_default();
+                self.case["review"] = json!({"spec_sha256": hash, "by": "test", "accepted_assumptions": ACCEPTED});
+            }
+            write(&self.dir.join("case.json"), &self.case.to_string());
+            let src = self.dir.join("in.bpf.c");
+            let c = ir::Spec::parse(&self.spec).or_else(|_| ir::Spec::parse(&read_json(&repo().join("pipeline/cases/cve-2026-53362/ir.json")))).unwrap().to_c();
+            write(&src, &edit(c));
+            let work = self.dir.join("work");
+            prepare(&self.dir, &src, &work);
+            if self.vm.is_object() && self.vm["environment"].is_null() {
+                self.vm["environment"] = json!({"shield_object_sha256": file_hash(&work.join("shield.o"))});
+            }
+            write(&work.join("vm.json"), &self.vm.to_string());
+            write(&work.join("coverage.json"), &json!({"status": "passed", "routes_accepted": 0}).to_string());
+            let v = report(&self.dir, &work);
+            (v, read_json(&work.join("report.json")))
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn failed(r: &Value) -> Vec<&str> {
+        r["checks"].as_array().unwrap().iter().filter(|c| c["status"] == "failed").filter_map(|c| c["check"].as_str()).collect()
+    }
+
+    fn same(s: String) -> String {
+        s
+    }
+
+    #[test]
+    fn end_to_end_verified_and_report_contents() {
+        let Some(mut b) = Bench::new("good") else { return };
+        let (v, r) = b.verdict(same);
+        assert_eq!(v, "VERIFIED", "{:#}", r["reasons_not_verified"]);
+        assert_eq!(r["reasons_not_verified"], json!([]));
+        assert_eq!(r["claims"]["all_attack_paths_known"]["status"], "not established");
+        assert_eq!(r["claims"]["bytecode_matches_specification"]["status"], "established");
+        for k in ["cve", "affected", "attack_paths", "assumptions", "translation", "solver", "independent_spec", "runtime"] {
+            assert!(!r[k].is_null(), "report has no {k}");
+        }
+        for p in ["/specification/sha256", "/formal_model/sha256", "/artifacts/shield_object_sha256", "/artifacts/shield_source_sha256"] {
+            assert_eq!(r.pointer(p).and_then(|x| x.as_str()).map(str::len), Some(64), "{p}");
+        }
+    }
+
+    #[test]
+    fn end_to_end_wrong_bytecode_is_rejected() {
+        let Some(mut b) = Bench::new("bytecode") else { return };
+        // Every test still passes: only L2TP, seen by no other check here, is let through.
+        let (v, r) = b.verdict(|c| c.replace("p_splice_pages)\n", "p_splice_pages && s_protocol != 115)\n"));
+        assert_eq!(v, "REJECTED");
+        assert!(failed(&r).contains(&spec::TRANSLATION), "{:?}", failed(&r));
+    }
+
+    #[test]
+    fn end_to_end_unmodeled_bytecode_is_not_verified() {
+        let Some(mut b) = Bench::new("unmodeled") else { return };
+        let (v, r) = b.verdict(|c| c + "SEC(\"fentry/tcp_close\")\nint extra(void *c)\n{\n\treturn 0;\n}\n");
+        assert_eq!(v, "PARTIALLY_VERIFIED", "{:?}", failed(&r));
+        assert!(r["unsupported_constructs"].to_string().contains("fentry/tcp_close"));
+    }
+
+    #[test]
+    fn end_to_end_consistent_misunderstanding_is_rejected() {
+        let Some(mut b) = Bench::new("misunderstood") else { return };
+        // UDP only, in the rule and the model alike; even the review is in place.
+        b.spec["predicates"][2]["expr"] = json!(["eq", "protocol", {"u16": 17}]);
+        b.spec["deny"]["when"] = b.spec["attack"].clone();
+        let (v, r) = b.verdict(same);
+        assert_eq!(v, "REJECTED");
+        assert_eq!(failed(&r), ["independent spec (z3): attack_denied"]);
+    }
+
+    /// The same misunderstanding with nobody to contradict it: the reviewer
+    /// missed it too, and the case has no second specification.
+    #[test]
+    fn end_to_end_verified_needs_a_second_specification() {
+        let Some(mut b) = Bench::new("no-second") else { return };
+        b.spec["predicates"][2]["expr"] = json!(["eq", "protocol", {"u16": 17}]);
+        b.spec["deny"]["when"] = b.spec["attack"].clone();
+        b.case.as_object_mut().unwrap().remove("spec");
+        let (v, r) = b.verdict(same);
+        assert_eq!(v, "PARTIALLY_VERIFIED");
+        assert!(r["reasons_not_verified"].to_string().contains("independent spec (z3): attack_denied"));
+    }
+
+    #[test]
+    fn end_to_end_vm_run_of_another_object_does_not_count() {
+        for (name, env) in [("other", json!({"shield_object_sha256": "0"})), ("unrecorded", json!({}))] {
+            let Some(mut b) = Bench::new(&format!("object-{name}")) else { return };
+            b.vm["environment"] = env;
+            let (v, r) = b.verdict(same);
+            assert_eq!(v, "PARTIALLY_VERIFIED", "{name}");
+            assert!(!r["checks"].as_array().unwrap().iter().any(|c| c["status"] == "passed"
+                && ["behavior", "runtime: ", "load "].iter().any(|p| c["check"].as_str().unwrap().starts_with(p))), "{name}");
+        }
+    }
+
+    #[test]
+    fn end_to_end_shield_that_does_nothing_is_unverified() {
+        let Some(mut b) = Bench::new("noop") else { return };
+        b.case.as_object_mut().unwrap().retain(|k, _| k != "ir" && k != "spec");
+        for t in ["udp6_splice_more", "l2tp6_splice_more"] {
+            b.vm["baseline"][t] = json!("denied");
+        }
+        b.vm["after"] = b.vm["baseline"].clone();
+        let (v, r) = b.verdict(|c| c.replace("ret = -13;", "ret = 0;").replace("return -13;", "return 0;"));
+        assert_eq!(v, "UNVERIFIED", "{:#}", r["checks"]);
+    }
+
+    #[test]
+    fn end_to_end_blocking_beyond_the_declared_uses_is_in_the_summary() {
+        let Some(mut b) = Bench::new("overblock") else { return };
+        b.verdict(same);
+        let s = fs::read_to_string(b.dir.join("work/summary.txt")).unwrap();
+        assert!(s.contains("denies some calls that are neither"), "{s}");
+    }
+
+    #[test]
+    fn end_to_end_specification_problems_block_verified() {
+        type Edit = fn(&mut Bench);
+        let edits: [(&str, Edit, &str); 10] = [
+            ("another CVE", |b| b.spec["cve"] = json!("CVE-1999-0001"), "REJECTED"),
+            ("malformed", |b| { b.spec.as_object_mut().unwrap().remove("invariants"); }, "REJECTED"),
+            ("wrong hook", |b| b.spec["hook"] = json!("socket_sendmessage"), "REJECTED"),
+            ("wrong arguments", |b| { b.spec["args"].as_array_mut().unwrap().pop(); }, "REJECTED"),
+            ("false citation", |b| b.spec["evidence"][0]["lines"] = json!([1, 2]), "REJECTED"),
+            ("unknown path", |b| b.spec["attack_paths"][1]["mitigation"] = json!("unknown"), "PARTIALLY_VERIFIED"),
+            ("untested path", |b| b.case["attack_paths"]["l2tp6_splice"] = json!([]), "PARTIALLY_VERIFIED"),
+            ("stale review", |b| b.case["review"] = json!({"spec_sha256": "0", "by": "test", "accepted_assumptions": ACCEPTED}), "PARTIALLY_VERIFIED"),
+            ("open critical assumption", |b| {
+                let hash = ir::Spec::parse(&b.spec).unwrap().hash();
+                b.case["review"] = json!({"spec_sha256": hash, "by": "test", "accepted_assumptions": []});
+            }, "PARTIALLY_VERIFIED"),
+            ("no typed specification", |b| { b.case.as_object_mut().unwrap().remove("ir"); }, "PARTIALLY_VERIFIED"),
+        ];
+        std::thread::scope(|s| for (name, edit, want) in edits {
+            s.spawn(move || {
+                let Some(mut b) = Bench::new(&format!("spec-{}", name.replace(' ', "-"))) else { return };
+                edit(&mut b);
+                let (v, r) = b.verdict(same);
+                assert_eq!(v, want, "{name}: {:#}", r["reasons_not_verified"]);
+            });
+        });
+    }
+
+    #[test]
+    fn end_to_end_runtime_regressions_block_verified() {
+        type Edit = fn(&mut Value);
+        let edits: [(&str, Edit, &str); 7] = [
+            ("exploit gets through", |v| v["shielded"]["udp6_splice_more"] = json!("allowed"), "REJECTED"),
+            ("normal use broken", |v| v["shielded"]["tcp6_splice"] = json!("denied"), "REJECTED"),
+            ("load refused", |v| v["load"] = json!({"ok": false, "log": "verifier"}), "REJECTED"),
+            ("program left behind", |v| v["unload"]["leftover"] = json!(["shieldsmith_shie"]), "REJECTED"),
+            ("system changed after unload", |v| v["after"]["udp6_send"] = json!("error:1"), "REJECTED"),
+            ("fix already in the kernel", |v| { v["baseline"]["udp6_splice_more"] = json!("denied"); v["after"] = v["baseline"].clone(); }, "PARTIALLY_VERIFIED"),
+            ("no VM run", |v| *v = Value::Null, "PARTIALLY_VERIFIED"),
+        ];
+        let Some(mut b) = Bench::new("vm") else { return };
+        assert_eq!(b.verdict(same).0, "VERIFIED");
+        let work = b.dir.join("work");
+        for (name, edit, want) in edits {
+            let mut vm = b.vm.clone();
+            edit(&mut vm);
+            write(&work.join("vm.json"), &vm.to_string());
+            assert_eq!(report(&b.dir, &work), want, "{name}");
         }
     }
 }

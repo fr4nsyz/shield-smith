@@ -6,7 +6,7 @@
  "vulnerable_operation": {"summary": "AEAD sockets accept spliced pages and later write into them", "file": "crypto/af_alg.c", "function": "af_alg_sendmsg", "evidence": ["splice_use"]},
  "privileges": "none: AF_ALG sockets need no capability",
  "hook": "socket_sendmsg",
- "args": [{"name": "sock", "kind": "pointer"}, {"name": "msg", "kind": "pointer"}, {"name": "size", "kind": "scalar"}],
+ "args": [{"name": "sock", "kind": "pointer", "null": "never"}, {"name": "msg", "kind": "pointer", "null": "never"}, {"name": "size", "kind": "scalar"}],
  "state": [
   {"name": "family", "type": "u16", "from": ["sock", ["socket", "sk"], ["sock", "__sk_common.skc_family"]]},
   {"name": "flags", "type": "u32", "from": ["msg", ["msghdr", "msg_flags"]]}

@@ -11,18 +11,20 @@ jobs:
       - uses: actions/checkout@v4
       - name: install z3 and clang
         run: sudo apt-get update && sudo apt-get install -y z3 clang
-      # The formal core builds on any OS; the per-CVE behavior binaries are
-      # Linux-only and need a VM, so they are not built here.
-      - name: build the checker, pipeline and coverage crates
-        run: cargo build --release -p checker -p pipeline -p kgraph
-      # The seccomp proof needs only z3 (no clang, no third_party/shirudo),
-      # so it reproduces in CI. The BPF-LSM proofs need vmlinux.h (see
-      # scripts/setup.sh) and run in the VM, not here.
-      - name: reproduce the seccomp proof
-        run: cargo test --release -p checker --test seccomp
-      # Specification, compilers, translation check and verdict rules, against
-      # a small stand-in vmlinux.h. Tests that need third_party skip themselves.
-      - name: specification and translation tests
-        run: cargo test --release -p ir -p pipeline && cargo test --release -p checker --test translate
-      - name: driver tests
-        run: cargo test --release --manifest-path driver/Cargo.toml
+      - name: fetch the kernel tree and vmlinux.h the tests use
+        run: ./scripts/setup.sh
+      - name: build everything, including the per-CVE behavior tests
+        run: |
+          cargo build --release --workspace
+          cargo build --release --manifest-path driver/Cargo.toml
+      # A test that cannot find what it needs must fail here, not skip itself.
+      - name: test
+        env:
+          SHIELDSMITH_NO_SKIP: 1
+        run: |
+          cargo test --release --workspace --no-fail-fast
+          cargo test --release --manifest-path driver/Cargo.toml
+      - name: reproduce the proofs
+        run: ./scripts/prove.sh
+  # The behavior tests themselves load shields into an unpatched kernel, so
+  # they run in the test VM (pipeline/README.md), not here.

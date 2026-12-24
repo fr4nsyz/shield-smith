@@ -5,20 +5,26 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-dst="$root/third_party/shirudo"
-# Pin: the Shirudo tree these shields and specs were written against.
-rev="ae81e2cef042e07d219fb1fc7961422a3af9a5a4"
-url="https://github.com/shirudo-dev/shirudo"
 
-if [ -e "$dst/upatches/kernel-cve/vmlinux.h" ]; then
-    echo "already present: $dst"
-    exit 0
+# fetch <directory> <a file it must contain> <url> <commit>
+fetch() {
+    dst="$root/third_party/$1"
+    if [ -e "$dst/$2" ]; then
+        echo "already present: $dst"
+        return
+    fi
+    echo "fetching $3 @ $4"
+    git init -q "$dst" && git -C "$dst" fetch -q --depth 1 "$3" "$4" && git -C "$dst" checkout -q FETCH_HEAD || return 1
+    echo "done: $dst"
+}
+
+# Linux v7.2, the source tree the specifications cite (about 2 GB).
+fetch linux-v7.2 Makefile https://github.com/torvalds/linux 8d3ae59288f1e7d58d76558a6ee96d533bc5019f
+
+# The Shirudo tree these shields and specs were written against.
+if ! fetch shirudo upatches/kernel-cve/vmlinux.h https://github.com/shirudo-dev/shirudo ae81e2cef042e07d219fb1fc7961422a3af9a5a4; then
+    echo "Shirudo may be access-restricted. You still have the seccomp proof, and can"
+    echo "point the checker's include dir at any recent kernel's vmlinux.h:"
+    echo "bpftool btf dump file /sys/kernel/btf/vmlinux format c"
+    exit 1
 fi
-echo "cloning $url @ $rev"
-echo "(Shirudo may be access-restricted; if this fails, you still have the"
-echo " seccomp proof, and can point the checker's include dir at any recent"
-echo " kernel's vmlinux.h: bpftool btf dump file /sys/kernel/btf/vmlinux format c)"
-mkdir -p "$root/third_party"
-git clone --filter=blob:none "$url" "$dst"
-git -C "$dst" checkout "$rev"
-echo "done: $dst"

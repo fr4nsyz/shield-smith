@@ -1,9 +1,11 @@
 //! Checks on the specification itself, and what they add to the report.
 
 use crate::{Check, behavior_status, ck, lsm_hooks, repo};
-use ir::{Spec, evidence};
+use ir::{OnNull, Spec, evidence};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const STRUCTURE: &str = "specification: structure";
 pub const EVIDENCE: &str = "specification: cited source found";
@@ -20,7 +22,73 @@ pub fn kernel_tree() -> PathBuf {
     repo().join("third_party/linux-v7.2")
 }
 
-/// The hook must exist, be able to deny, and have these parameters.
+fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => c_files(&e.path(), out),
+            Ok(t) if t.is_file() && e.path().extension().is_some_and(|x| x == "c") => out.push(e.path()),
+            _ => {}
+        }
+    }
+}
+
+/// Every call of a hook in the kernel source, as ("file:line", arguments).
+/// Kept for the life of the process: reading the whole tree takes seconds.
+fn hook_calls(hook: &str) -> Vec<(String, Vec<String>)> {
+    type Calls = Vec<(String, Vec<String>)>;
+    static SEEN: Mutex<BTreeMap<String, Calls>> = Mutex::new(BTreeMap::new());
+    let mut seen = SEEN.lock().unwrap();
+    if let Some(calls) = seen.get(hook) {
+        return calls.clone();
+    }
+    let tree = kernel_tree();
+    let mut files = vec![];
+    c_files(&tree, &mut files);
+    let names = [format!("security_{hook}("), format!("call_int_hook({hook},")];
+    let scan = |files: &[PathBuf]| {
+        let mut out: Calls = vec![];
+        for f in files {
+            let text = std::fs::read(f).unwrap_or_default();
+            let text = String::from_utf8_lossy(&text);
+            for name in &names {
+                for (at, _) in text.match_indices(name.as_str()) {
+                    let line = text[..at].matches('\n').count() + 1;
+                    out.push((format!("{}:{line}", f.strip_prefix(&tree).unwrap().display()), call_arguments(&text[at + name.len()..])));
+                }
+            }
+        }
+        out
+    };
+    let share = files.len().div_ceil(std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
+    let mut out: Calls = std::thread::scope(|s| {
+        let parts: Vec<_> = files.chunks(share).map(|c| s.spawn(|| scan(c))).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+    });
+    out.sort();
+    seen.insert(hook.into(), out.clone());
+    out
+}
+
+/// Splits the arguments of a call whose opening parenthesis was just read.
+fn call_arguments(text: &str) -> Vec<String> {
+    let (mut depth, mut out) = (0, vec![String::new()]);
+    for c in text.chars() {
+        match c {
+            ')' if depth == 0 => break,
+            ',' if depth == 0 => {
+                out.push(String::new());
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        out.last_mut().unwrap().push(c);
+    }
+    out.iter().map(|a| a.trim().to_string()).collect()
+}
+
+/// The hook must exist, be able to deny, allow with 0, and have these parameters.
 fn hook_problems(spec: &Spec) -> Vec<String> {
     let hooks = lsm_hooks();
     if hooks.is_empty() {
@@ -33,9 +101,20 @@ fn hook_problems(spec: &Spec) -> Vec<String> {
     if h.ret != "int" {
         out.push(format!("hook {} returns {}, so it cannot deny", h.name, h.ret));
     }
+    if h.default != "0" {
+        out.push(format!("hook {} returns {} when it has no opinion, not 0; a shield that returns 0 there would change normal behavior, so it is not supported", h.name, h.default));
+    }
     let kinds: Vec<bool> = h.params.iter().map(|p| p.0.ends_with('*')).collect();
     if kinds != spec.args.iter().map(|a| a.pointer).collect::<Vec<_>>() {
         out.push(format!("args do not match {}({})", h.name, crate::signature(&h.params)));
+        return out;
+    }
+    for (i, a) in spec.args.iter().enumerate().filter(|(_, a)| a.on_null == Some(OnNull::Never)) {
+        // Finding none proves nothing: NULL can also arrive in a variable.
+        let at: Vec<String> = hook_calls(&spec.hook).into_iter().filter(|(_, args)| args.get(i).is_some_and(|x| x == "NULL")).map(|c| c.0).collect();
+        if !at.is_empty() {
+            out.push(format!("args: the kernel passes NULL for {:?} at {}, so \"null\" must be \"allow\" or \"deny\"", a.name, at.join(", ")));
+        }
     }
     out
 }
@@ -72,6 +151,7 @@ pub fn check(raw: &Value, cve: &Value) -> (Option<Spec>, Value) {
     let out = json!({
         "problems": problems,
         "sha256": spec.hash(),
+        "hook_arguments": lsm_hooks().iter().find(|h| h.name == spec.hook).map(|h| h.params.iter().map(|p| checker::btf::plain_type(&p.0)).collect::<Vec<_>>()),
         "schema_version": ir::SCHEMA_VERSION,
         "model_sha256": spec.model_hash(),
         "evidence": evidence::check(&spec, &kernel_tree()),
@@ -112,12 +192,26 @@ pub fn path_status(case: &Value, sc: &Value, vm: &Value) -> Vec<Value> {
     }).collect()
 }
 
-/// Critical assumptions from the specification and from the checker's model,
-/// each marked with whether the reviewer accepted it.
-pub fn assumptions(case: &Value, sc: &Value, reports: &[&Value]) -> Vec<Value> {
+/// "7.2" of "7.2.0-31-generic".
+fn major_minor(release: &str) -> String {
+    release.split(['.', '-']).take(2).collect::<Vec<_>>().join(".")
+}
+
+/// Citations, hook list and call graph describe one kernel, and the tests may
+/// run on another. The id names both, so accepting one pair accepts no other.
+fn kernel_assumption(sc: &Value, tested: Option<&str>) -> Option<Value> {
+    let (analysed, tested) = (sc["spec"]["source_tree"].as_str()?, tested?);
+    (major_minor(analysed) != major_minor(tested)).then(|| json!([{"id": format!("analysed_{analysed}_tested_{tested}"), "critical": true,
+        "statement": format!("the attack paths, hook placement and cited code of Linux {analysed} also hold on the tested kernel {tested}")}]))
+}
+
+/// Critical assumptions from the specification, the checker's model and the
+/// choice of test kernel, each marked with whether the reviewer accepted it.
+pub fn assumptions(case: &Value, sc: &Value, reports: &[&Value], tested: Option<&str>) -> Vec<Value> {
     let ok = reviewed(case, sc["sha256"].as_str());
     let mut out: Vec<Value> = vec![];
-    let sources = std::iter::once(("specification", &sc["spec"]["assumptions"])).chain(reports.iter().map(|r| ("checker model", &r["assumptions"])));
+    let kernel = kernel_assumption(sc, tested).unwrap_or_default();
+    let sources = [("specification", &sc["spec"]["assumptions"]), ("test kernel", &kernel)].into_iter().chain(reports.iter().map(|r| ("checker model", &r["assumptions"])));
     for (from, l) in sources {
         for a in list(l) {
             if out.iter().any(|o| o["id"] == a["id"] && o["source"] == from) {

@@ -1,7 +1,7 @@
 //! The parts of a BPF object the checker must see and `objcopy` drops:
 //! symbols, relocations, and CO-RE relocations. ELF64 little-endian only.
 
-use crate::Error;
+use crate::{Error, btf::Btf};
 
 type R<T> = Result<T, Error>;
 
@@ -11,13 +11,13 @@ fn bytes<const N: usize>(d: &[u8], at: usize) -> R<[u8; N]> {
 fn u16le(d: &[u8], at: usize) -> R<u16> {
     Ok(u16::from_le_bytes(bytes(d, at)?))
 }
-fn u32le(d: &[u8], at: usize) -> R<u32> {
+pub(crate) fn u32le(d: &[u8], at: usize) -> R<u32> {
     Ok(u32::from_le_bytes(bytes(d, at)?))
 }
 fn u64le(d: &[u8], at: usize) -> R<u64> {
     Ok(u64::from_le_bytes(bytes(d, at)?))
 }
-fn cstr(d: &[u8], at: usize) -> R<String> {
+pub(crate) fn cstr(d: &[u8], at: usize) -> R<String> {
     let s = d.get(at..).ok_or("bad string offset")?;
     let n = s.iter().position(|b| *b == 0).ok_or("unterminated string")?;
     Ok(String::from_utf8_lossy(&s[..n]).into_owned())
@@ -53,7 +53,7 @@ pub struct Reloc {
 pub struct CoreReloc {
     /// Byte offset in the program section.
     pub at: usize,
-    pub type_id: usize,
+    pub type_id: u32,
     pub access: String,
     /// enum bpf_core_relo_kind
     pub kind: u32,
@@ -168,7 +168,7 @@ impl Object {
                 if sec == name {
                     out.push(CoreReloc {
                         at: u32le(ext, p)? as usize,
-                        type_id: u32le(ext, p + 4)? as usize,
+                        type_id: u32le(ext, p + 4)?,
                         access: cstr(btf, strings + u32le(ext, p + 8)? as usize)?,
                         kind: u32le(ext, p + 12)?,
                     });
@@ -184,63 +184,7 @@ impl Object {
     }
 
     /// The field a CO-RE relocation follows, as "struct.member.member".
-    /// Anonymous members are left out, as in C.
     pub fn core_field(&self, r: &CoreReloc) -> R<String> {
-        let btf = self.contents(".BTF").ok_or("no type information")?;
-        let (hdr, len) = (u32le(btf, 4)? as usize, u32le(btf, 12)? as usize);
-        let (start, strings) = (hdr + u32le(btf, 8)? as usize, hdr + u32le(btf, 16)? as usize);
-        // Offsets of the type records; ids start at 1.
-        let (mut types, mut p) = (vec![0], start);
-        while p < start + len {
-            types.push(p);
-            let info = u32le(btf, p + 4)?;
-            let n = (info & 0xffff) as usize;
-            p += 12 + match info >> 24 & 0x1f {
-                1 | 14 | 17 => 4,
-                3 => 12,
-                4 | 5 | 15 | 19 => 12 * n,
-                6 | 13 => 8 * n,
-                2 | 7..=12 | 16 | 18 => 0,
-                k => return Err(format!("unknown BTF kind {k}")),
-            };
-        }
-        // Follows typedefs and qualifiers to (record offset, kind).
-        let resolve = |mut id: usize| -> R<(usize, u32)> {
-            for _ in 0..32 {
-                let at = *types.get(id).filter(|_| id != 0).ok_or("bad BTF type id")?;
-                let kind = u32le(btf, at + 4)? >> 24 & 0x1f;
-                if !matches!(kind, 8..=11 | 18) {
-                    return Ok((at, kind));
-                }
-                id = u32le(btf, at + 8)? as usize;
-            }
-            Err("BTF type chain too long".into())
-        };
-        let mut steps = r.access.split(':').map(|s| s.parse::<usize>().map_err(|_| format!("bad CO-RE access {:?}", r.access)));
-        if steps.next().transpose()? != Some(0) {
-            return Err("CO-RE access into an array of structs".into());
-        }
-        let (mut at, mut kind) = resolve(r.type_id)?;
-        let mut name = cstr(btf, strings + u32le(btf, at)? as usize)?;
-        for i in steps {
-            let i = i?;
-            let next = match kind {
-                3 => {
-                    name += &format!("[{i}]");
-                    u32le(btf, at + 12)?
-                }
-                4 | 5 if i < (u32le(btf, at + 4)? & 0xffff) as usize => {
-                    let m = at + 12 + 12 * i;
-                    let n = cstr(btf, strings + u32le(btf, m)? as usize)?;
-                    if !n.is_empty() {
-                        name += &format!(".{n}");
-                    }
-                    u32le(btf, m + 4)?
-                }
-                _ => return Err(format!("bad CO-RE access {:?}", r.access)),
-            };
-            (at, kind) = resolve(next as usize)?;
-        }
-        Ok(name)
+        Btf::parse(self.contents(".BTF").ok_or("no type information")?)?.field(r.type_id, &r.access)
     }
 }

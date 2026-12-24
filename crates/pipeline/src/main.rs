@@ -185,6 +185,7 @@ fn coverage(case: &Value, secs: &[String], accepted: &[(String, String)]) -> Val
 
 const LOAD: &str = "load (kernel verifier + attach)";
 const UNLOAD: &str = "runtime: unload restores normal behavior";
+const HOOK_ARGS: &str = "runtime: hook arguments on the tested kernel";
 const BAD_LOAD: &str = "runtime: rejected load leaves the system working";
 const COVERAGE: &str = "coverage (kernel call graph)";
 
@@ -289,6 +290,20 @@ fn behavior_status(case: &Value, vm: &Value, name: &str) -> (&'static str, Strin
         ("not observable", format!("this normal use gives {base} on kernel {kernel} even without the shield"))
     } else {
         ("passed", format!("{base} without the shield, {got} with it"))
+    }
+}
+
+/// A shield reads its arguments by position, and the kernel verifier accepts
+/// that whatever they are, so the tested kernel's own types must be compared.
+fn hook_argument_check(sc: &Value, vm: &Value) -> Check {
+    let want = &sc["hook_arguments"];
+    let got = &vm["environment"]["hook_arguments"][format!("lsm/{}", sc["spec"]["hook"].as_str().unwrap_or(""))];
+    if want.is_null() || got.is_null() {
+        ck(HOOK_ARGS, "unchecked", "the hook's arguments are not known for both kernels")
+    } else if got != want {
+        ck(HOOK_ARGS, "failed", format!("Linux {} passes {want}, the tested kernel passes {got}; the shield would read the wrong argument", sc["spec"]["source_tree"]))
+    } else {
+        ck(HOOK_ARGS, "passed", format!("{got}"))
     }
 }
 
@@ -397,8 +412,8 @@ fn verdict(case: &Value, checks: &[Check]) -> &'static str {
     }
 }
 
-const MANDATORY: [&str; 21] = [
-    "compile", LOAD, UNLOAD, BAD_LOAD, COVERAGE,
+const MANDATORY: [&str; 22] = [
+    "compile", LOAD, HOOK_ARGS, UNLOAD, BAD_LOAD, COVERAGE,
     spec::STRUCTURE, spec::EVIDENCE, spec::CONSISTENCY, spec::PATHS, spec::ASSUMPTIONS, spec::REVIEW, spec::MODEL, spec::TRANSLATION,
     "logic (z3): attack_denied", "logic (z3): benign_allowed", "logic (z3): ret_valid",
     "logic (z3): attack_sat", "logic (z3): benign_sat", "logic (z3): attack_benign_disjoint",
@@ -460,6 +475,9 @@ fn report(case_dir: &Path, work: &Path) -> &'static str {
         });
         checks.extend(behavior_checks(&case, &vm));
         checks.extend(runtime_checks(&vm));
+        if !sc.is_null() {
+            checks.push(hook_argument_check(&sc, &vm));
+        }
         checks.extend(z3_checks(&z3, "logic (z3)"));
         checks.extend(z3_checks(&second, "independent spec (z3)"));
         if second.is_null() && !sc.is_null() {
@@ -467,7 +485,7 @@ fn report(case_dir: &Path, work: &Path) -> &'static str {
         }
     }
     let paths = spec::path_status(&case, &sc, &vm);
-    let assumed = spec::assumptions(&case, &sc, &[&z3["report"], &second["report"]]);
+    let assumed = spec::assumptions(&case, &sc, &[&z3["report"], &second["report"]], vm["kernel"].as_str());
     checks.extend(spec::checks(&case, &sc, &paths, &assumed, &tv));
     checks.extend(coverage_checks(&cov));
 
@@ -557,6 +575,8 @@ fn prompt(case_dir: &Path) {
 struct Hook {
     name: String,
     ret: String,
+    /// What the hook returns when no LSM objects.
+    default: String,
     /// (type, name)
     params: Vec<(String, String)>,
 }
@@ -589,7 +609,7 @@ fn lsm_hooks() -> Vec<Hook> {
             let name: String = p.chars().rev().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect::<Vec<_>>().into_iter().rev().collect();
             (p[..p.len() - name.len()].trim().to_string(), name)
         }).collect();
-        out.push(Hook { name: items[2].clone(), ret: items[0].clone(), params });
+        out.push(Hook { name: items[2].clone(), ret: items[0].clone(), default: items[1].clone(), params });
     }
     out
 }
@@ -601,7 +621,7 @@ fn signature(params: &[(String, String)]) -> String {
 const SPEC_TASK: &str = "You are writing a security specification for a temporary mitigation of a Linux kernel vulnerability: which calls at one BPF LSM hook must be denied. Tools compile it, without further judgement, into the mitigation and into a formal model, so a mistake in it becomes a mistake in both. Say what you do not know instead of guessing. Work only from the text in this message. Do not use any tools: do not read or write files, search, browse, or run commands.
 
 The specification is one JSON object. Every key in the example below is required and no others are accepted.
-- \"hook\": one of the candidate hooks below, without \"lsm/\". \"args\" names all of its parameters in order, each \"pointer\" or \"scalar\".
+- \"hook\": one of the candidate hooks below, without \"lsm/\". \"args\" names all of its parameters in order, each \"pointer\" or \"scalar\". A pointer that \"state\" reads through also needs \"null\", what a call with NULL there means: \"allow\" or \"deny\" it, or \"never\" if the kernel never does it. A tool looks for callers that pass NULL.
 - \"state\": the values the rule reads. \"type\" is u8, u16, u32, u64, s32 or ptr and must match the size of the kernel field. \"from\" is a parameter followed by [struct, member] hops (every hop but the last must be a pointer; member may be a dotted path), or only [parameter] for a scalar parameter, or {\"current\": \"uid\"} for the caller's uid (u32).
 - \"predicates\": named conditions. \"expr\" compares a state value with a typed constant or another state value of the same type: eq, ne, lt, le, gt, ge, any_bits (a & b != 0), no_bits (a & b == 0), combined with and, or, not. ptr allows only eq and ne with {\"ptr\": 0}. Each needs evidence.
 - \"attack\", \"deny.when\", \"permit[].when\": combine [\"pred\", id] with and, or, not. \"attack\" is every input that can trigger the bug: include every protocol, family, flag or type that reaches the same code, not just the one in the CVE text. \"deny.when\" must cover all of \"attack\". \"permit\" lists legitimate uses that must keep working, as large as safety allows.
@@ -635,6 +655,9 @@ fn spec_prompt(case_dir: &Path) {
         let g = kgraph::graph::Graph::load(&dir);
         for c in kgraph::hook_candidates(&g, &targets(&case), 10) {
             let h = c["hook"].as_str().unwrap_or("");
+            if hooks.iter().any(|x| x.name == h && x.default != "0") {
+                continue;
+            }
             let sig = hooks.iter().find(|x| x.name == h).map(|x| signature(&x.params)).unwrap_or_default();
             let skip = c["bypass_syscalls"].as_array().into_iter().flatten().filter_map(|s| s.as_str()).take(5).collect::<Vec<_>>().join(", ");
             cands += &format!("- lsm/{h}({sig}): {} of the {} syscalls that reach the patched code can get there without running this hook{}\n",
@@ -801,6 +824,7 @@ mod tests {
     impl Bench {
         fn new(name: &str) -> Option<Bench> {
             if !include_dir().join("vmlinux.h").exists() || !spec::kernel_tree().join("Makefile").exists() {
+                assert!(std::env::var_os("SHIELDSMITH_NO_SKIP").is_none(), "third_party is missing (scripts/setup.sh)");
                 eprintln!("skipped: needs third_party (scripts/setup.sh)");
                 return None;
             }
@@ -814,7 +838,7 @@ mod tests {
             case["coverage"]["automatic"] = json!(false);
             let base = json!({"udp6_send": "allowed", "udp6_splice_more": "allowed", "l2tp6_splice_more": "allowed", "tcp6_splice": "allowed"});
             let step = json!({"ok": true, "leftover": []});
-            let vm = json!({"kernel": "test", "load": {"ok": true, "log": ""}, "baseline": base, "shielded": case["expect"],
+            let vm = json!({"kernel": "7.2.0-test", "load": {"ok": true, "log": ""}, "baseline": base, "shielded": case["expect"],
                             "unload": step, "bad_load": step, "after": base});
             Some(Bench { dir, spec, case, vm })
         }
@@ -833,7 +857,8 @@ mod tests {
             let work = self.dir.join("work");
             prepare(&self.dir, &src, &work);
             if self.vm.is_object() && self.vm["environment"].is_null() {
-                self.vm["environment"] = json!({"shield_object_sha256": file_hash(&work.join("shield.o"))});
+                self.vm["environment"] = json!({"shield_object_sha256": file_hash(&work.join("shield.o")),
+                    "hook_arguments": {"lsm/socket_sendmsg": ["struct socket*", "struct msghdr*", "int"]}});
             }
             write(&work.join("vm.json"), &self.vm.to_string());
             write(&work.join("coverage.json"), &json!({"status": "passed", "routes_accepted": 0}).to_string());
@@ -943,6 +968,70 @@ mod tests {
         b.verdict(same);
         let s = fs::read_to_string(b.dir.join("work/summary.txt")).unwrap();
         assert!(s.contains("denies some calls that are neither"), "{s}");
+    }
+
+    /// A one-rule specification at another hook, reading one u32 field.
+    fn at_hook(b: &mut Bench, hook: &str, args: Value, from: Value) {
+        b.spec["hook"] = json!(hook);
+        b.spec["args"] = args;
+        b.spec["state"] = json!([{"name": "x", "type": "u32", "from": from}]);
+        b.spec["predicates"] = json!([{"id": "p", "description": "d", "expr": ["eq", "x", {"u32": 7}], "evidence": ["af_inet6"]}]);
+        b.spec["attack"] = json!(["pred", "p"]);
+        b.spec["deny"]["when"] = json!(["pred", "p"]);
+        b.spec["permit"] = json!([{"id": "rest", "description": "d", "when": ["not", ["pred", "p"]]}]);
+        b.spec["invariants"][0]["predicates"] = json!(["p"]);
+    }
+
+    #[test]
+    fn hooks_that_do_not_allow_with_zero_are_refused() {
+        let Some(mut b) = Bench::new("default") else { return };
+        let s = |n: &str| json!({"name": n, "kind": "scalar"});
+        at_hook(&mut b, "task_prctl", json!([s("option"), s("arg2"), s("arg3"), s("arg4"), s("arg5")]), json!(["option"]));
+        let p = spec::check(&b.spec, &b.case["cve"]).1["problems"].to_string();
+        assert!(p.contains("-ENOSYS"), "{p}");
+    }
+
+    #[test]
+    fn an_argument_the_kernel_passes_as_null_cannot_be_declared_never_null() {
+        let Some(mut b) = Bench::new("null") else { return };
+        let mut check = |rule: &str| {
+            let args = json!([{"name": "p", "kind": "pointer"}, {"name": "info", "kind": "pointer"}, {"name": "sig", "kind": "scalar"},
+                              {"name": "cred", "kind": "pointer", "null": rule}]);
+            at_hook(&mut b, "task_kill", args, json!(["cred", ["cred", "uid.val"]]));
+            spec::check(&b.spec, &b.case["cve"]).1["problems"].clone()
+        };
+        let p = check("never").to_string();
+        assert!(p.contains("cred") && p.contains("kernel/signal.c:832"), "{p}");
+        assert_eq!(check("allow"), json!([]));
+    }
+
+    #[test]
+    fn end_to_end_hook_arguments_must_match_on_the_tested_kernel() {
+        for (name, got, want) in [
+            ("one missing", json!(["struct msghdr*", "int"]), "REJECTED"),
+            ("other type", json!(["struct socket*", "struct iov_iter*", "int"]), "REJECTED"),
+            ("not recorded", Value::Null, "PARTIALLY_VERIFIED"),
+        ] {
+            let Some(mut b) = Bench::new(&format!("args-{}", name.replace(' ', "-"))) else { return };
+            assert_eq!(b.verdict(same).0, "VERIFIED");
+            b.vm["environment"]["hook_arguments"]["lsm/socket_sendmsg"] = got;
+            write(&b.dir.join("work/vm.json"), &b.vm.to_string());
+            assert_eq!(report(&b.dir, &b.dir.join("work")), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn end_to_end_testing_another_kernel_than_analysed_must_be_accepted() {
+        let Some(mut b) = Bench::new("kernel") else { return };
+        b.vm["kernel"] = json!("6.8.0-31-generic");
+        let (v, r) = b.verdict(same);
+        assert_eq!(v, "PARTIALLY_VERIFIED");
+        assert!(r["reasons_not_verified"].to_string().contains("analysed_7.2_tested_6.8.0-31-generic"), "{:#}", r["reasons_not_verified"]);
+        b.case["review"]["accepted_assumptions"].as_array_mut().unwrap().push(json!("analysed_7.2_tested_6.8.0-31-generic"));
+        // Some clang versions never build the same bytes twice.
+        b.vm["environment"] = Value::Null;
+        let (v, r) = b.verdict(same);
+        assert_eq!(v, "VERIFIED", "{:#}", r["reasons_not_verified"]);
     }
 
     #[test]

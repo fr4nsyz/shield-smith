@@ -8,6 +8,7 @@
 //! Kernel memory is one symbolic byte array shared by program and spec, so
 //! both refer to the same kernel values.
 
+pub mod btf;
 pub mod elf;
 pub mod seccomp;
 pub mod translate;
@@ -960,21 +961,38 @@ fn model(obj: &str, spec: &Json, inc: &str, any_layout: bool) -> R<Model> {
     Ok(Model { walked, paths, sp, prelude, show, maps })
 }
 
+/// The pointers a spec takes to be non-NULL: arguments, and those it follows.
+fn never_null(spec: &Json) -> Vec<String> {
+    let mut out: Vec<String> = spec["nonnull"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+    for chain in spec["fields"].as_object().into_iter().flatten().filter_map(|f| f.1.as_array()) {
+        let mut name = chain.first().and_then(|r| r.as_str()).unwrap_or("?").to_string();
+        for hop in chain.iter().skip(1).take(chain.len().saturating_sub(2)) {
+            name += &format!("->{}", hop[1].as_str().unwrap_or("?"));
+            out.push(name.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// What every result of this checker takes for granted, as (id, critical,
 /// statement). Critical ones can hide a real bypass, so a person must accept
 /// them before a shield that relies on them counts as verified.
-fn assumptions_of(maps: &[String]) -> Json {
+fn assumptions_of(maps: &[String], spec: &Json) -> Json {
+    let pointers = format!("the kernel never passes or stores NULL for: {}", never_null(spec).join(", "));
     let mut out = vec![
         ("fields_relocated", false, "libbpf rewrites field offsets so each access reads the same named field on the running kernel"),
         ("memory_stable", true, "kernel memory does not change between two reads in one invocation, nor between the check and the use"),
-        ("pointers_nonnull", true, "hook arguments declared as pointers, and the pointers the specification follows, are never NULL"),
+        ("pointers_nonnull", true, pointers.as_str()),
         ("single_shield", false, "no other BPF-LSM program is attached to the same hook"),
     ];
     if !maps.is_empty() {
         out.push(("map_never_full", true, "map updates never fail for lack of space or memory; a full map can make a claim fail and open the shield"));
         out.push(("map_is_hash_u64", true, "every map used is a hash map with 8-byte keys"));
     }
-    out.iter().map(|(i, c, s)| json!({"id": i, "critical": c, "statement": s})).collect()
+    let own = spec["assumptions"].as_array().into_iter().flatten().cloned();
+    out.iter().map(|(i, c, s)| json!({"id": i, "critical": c, "statement": s})).chain(own).collect()
 }
 
 /// An obligation over many paths: any "sat" refutes it, and only all-"unsat" proves it.
@@ -1067,7 +1085,7 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
     if is_lock {
         results.extend(lock_pattern_proof()?);
     }
-    Ok(json!({"object": obj, "paths": walked, "reachable_paths": paths.len(), "claim_paths": claim_paths, "maps": maps, "assumptions": assumptions_of(&maps), "results": results}))
+    Ok(json!({"object": obj, "paths": walked, "reachable_paths": paths.len(), "claim_paths": claim_paths, "maps": maps, "assumptions": assumptions_of(&maps, spec), "results": results}))
 }
 
 /// Prove the per-object single-entry (lock) pattern once, independent of any

@@ -33,7 +33,7 @@ Version 1 covers one kind of policy: a stateless allow or deny decision at one B
 | `schema_version`, `cve`, `source_tree` | Version of this format, the CVE, and the kernel version the evidence cites |
 | `affected`, `privileges` | Versions, configs and privileges an attack needs. `{"unknown": "why"}` where not known |
 | `vulnerable_operation` | What goes wrong, in which file and function |
-| `hook`, `args` | Where the shield attaches and the hook's parameters |
+| `hook`, `args` | Where the shield attaches and the hook's parameters. Each pointer the policy reads through also states what a call with NULL there means: `"null": "allow"`, `"deny"`, or `"never"` if the kernel never does it |
 | `state` | Typed values the policy reads, each with the chain of struct fields that leads to it |
 | `predicates` | Named conditions over state. Each cites evidence |
 | `attack` | Every input that can trigger the bug |
@@ -58,7 +58,7 @@ Operators: `eq ne lt le gt ge any_bits no_bits`, and `and or not`. Their typing 
 
 | Check | Shows | Does not show |
 |---|---|---|
-| Structure | Well formed, for this case's CVE, types fit, hook exists, can deny, and has these parameters | |
+| Structure | Well formed, for this case's CVE, types fit, hook exists, can deny, allows with 0, and has these parameters. No caller in the source passes a literal NULL for a `"never"` argument | That NULL never arrives in a variable |
 | Cited source found | Each quote is at the stated lines, inside the stated function | That the quote supports the predicate |
 | Rules consistent (z3) | Attacks exist, all are denied, each permitted use is possible and never denied | That `attack` is complete |
 | Attack paths | Each declared path has evidence, is covered by the deny rule, and has an attack test that passed | That no other path exists |
@@ -81,7 +81,18 @@ The last one is what libbpf's relocation needs. A shield that reads a field at a
 
 It accepts one program with no maps, globals, function calls, kfuncs or other code in the object, and only the helpers `probe_read` (4), `get_current_uid_gid` (15) and `probe_read_kernel` (113). Anything else gives "unsupported", which blocks `VERIFIED`.
 
+NULL arguments are part of the comparison. The generated shield tests for them first, in argument order, so a failed read never decides such a call by accident. Each `"allow"` or `"deny"` adds a critical assumption for the reviewer: that no attack, or no normal use, arrives that way.
+
 It does not cover mistakes in libbpf itself, the kernel verifier's rewrites, the JIT, or kernel memory changing during the call. The report lists the assumptions it makes. Two of them are critical for every shield, so a reviewer must accept them: memory does not change between the check and the use, and the pointers followed are not NULL.
+
+## Kernel versions
+
+A shield reads hook arguments by position. libbpf relocates fields, not arguments, and the kernel verifier accepts the read whatever the argument is. `inode_setattr`, for example, takes three arguments in v7.2 and two in Ubuntu's 6.8. So:
+
+- The test VM reads the hook's argument types from its own kernel. If they differ from the analysed source, the shield is `REJECTED`.
+- If the tested kernel is not the analysed version, the report adds a critical assumption that names both, such as `analysed_7.2_tested_6.8.0-31-generic`. A reviewer who accepts it accepts that pair only.
+
+A verdict therefore holds for the kernel named in the report. Nothing checks the arguments when the shield is loaded elsewhere: test on each kernel release you deploy to.
 
 ## Verdicts
 
@@ -92,7 +103,7 @@ It does not cover mistakes in libbpf itself, the kernel verifier's rewrites, the
 | `PARTIALLY_VERIFIED` | Nothing failed, and the shield was shown to deny the attack: by an attack test, z3 or the translation check |
 | `UNVERIFIED` | Nothing failed, but the shield was not shown to deny anything. A good specification alone ends here, and so does a shield that does nothing |
 
-Mandatory: compile, load, unload, refused bad load, coverage, all specification checks, model agreement, translation, the z3 results for attacks, normal use and return values, the three z3 checks that the spec is not vacuous, the second specification's results for attacks and normal use, and every behavior test, with at least one attack and one normal use.
+Mandatory: compile, load, matching hook arguments, unload, refused bad load, coverage, all specification checks, model agreement, translation, the z3 results for attacks, normal use and return values, the three z3 checks that the spec is not vacuous, the second specification's results for attacks and normal use, and every behavior test, with at least one attack and one normal use.
 
 "Unchecked", "not observable" and "needs review" are incomplete, not failed. They block `VERIFIED` and never become a pass. A solver timeout is one of these. VM results count only if they were measured on the object that was checked. Shields without a typed specification, including every lock shield, cannot get past `PARTIALLY_VERIFIED`.
 

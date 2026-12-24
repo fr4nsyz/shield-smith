@@ -89,6 +89,19 @@ fn wrong_types_are_rejected() {
     }, "not defined for ptr");
 }
 
+/// A failed read through a NULL argument would otherwise decide the call silently.
+#[test]
+fn the_meaning_of_a_null_argument_must_be_stated() {
+    rejects(|v| { v["args"][0].as_object_mut().unwrap().remove("null"); }, "\"sock\" is read through");
+    rejects(|v| v["args"][0]["null"] = json!("maybe"), "null must be");
+    rejects(|v| v["args"][2]["null"] = json!("allow"), "\"size\" is not read through");
+    for rule in ["never", "allow", "deny"] {
+        let mut v = base();
+        v["args"][0]["null"] = json!(rule);
+        assert_eq!(Spec::parse(&v).unwrap().to_json()["args"][0]["null"], rule);
+    }
+}
+
 #[test]
 fn evidence_is_required_for_every_predicate() {
     rejects(|v| v["predicates"][0]["evidence"] = json!([]), "evidence: needs at least 1");
@@ -178,6 +191,7 @@ fn evidence_must_be_where_it_says() {
 fn cve_2026_53362_evidence_is_genuine() {
     let t = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../third_party/linux-v7.2");
     if evidence::tree_version(&t).is_none() {
+        assert!(std::env::var_os("SHIELDSMITH_NO_SKIP").is_none(), "no kernel tree (scripts/setup.sh)");
         eprintln!("skipped: no kernel tree at {}", t.display());
         return;
     }

@@ -4,7 +4,7 @@
 //!
 //! usage: shieldsmith-vm <shield.o> <tests binary> [kernel module ...]
 
-use checker::elf::Object;
+use checker::{btf::Btf, elf::Object};
 use serde_json::{Value, json};
 use std::process::Command;
 use std::time::Duration;
@@ -71,6 +71,18 @@ fn broken_copy(obj: &str) -> Option<String> {
     Some(p.display().to_string())
 }
 
+/// The argument types this kernel passes to each LSM hook the shield uses.
+fn hook_arguments(obj: &str) -> Value {
+    let kernel = std::fs::read("/sys/kernel/btf/vmlinux").unwrap_or_default();
+    let (Ok(o), Ok(btf)) = (Object::read(obj), Btf::parse(&kernel)) else {
+        return Value::Null;
+    };
+    o.programs().iter().filter_map(|(_, s)| {
+        let hook = s.name.strip_prefix("lsm/").or(s.name.strip_prefix("lsm.s/"))?;
+        Some((s.name.clone(), json!(btf.arguments(&format!("bpf_lsm_{hook}")))))
+    }).collect::<serde_json::Map<_, _>>().into()
+}
+
 fn read(p: &str) -> String {
     std::fs::read_to_string(p).unwrap_or_default().trim().to_string()
 }
@@ -94,6 +106,7 @@ fn main() {
         "boot_id": read("/proc/sys/kernel/random/boot_id"),
         "unix_time": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).ok(),
         "modules": a[3..],
+        "hook_arguments": hook_arguments(&a[1]),
         "shield_object_sha256": sha(&a[1]),
         "tests": a[2].rsplit('/').next(),
         "tests_sha256": sha(&a[2]),

@@ -3,14 +3,28 @@
 //! the checker compares the compiled bytecode with the SMT model, and
 //! `agreement_script` compares the SMT model with `Spec::denies`.
 
-use crate::{Source, Spec, expr::Ty};
+use crate::{Arg, OnNull, Source, Spec, expr::Ty};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+const NULL: &str = "(_ bv0 64)";
+
 impl Spec {
-    /// Reference meaning of the policy on concrete state values.
-    pub fn denies(&self, values: &BTreeMap<&str, u64>) -> bool {
-        let st = self.state.iter().map(|s| (s.name.as_str(), (s.ty, values[s.name.as_str()]))).collect();
+    /// Arguments that may be NULL, in order, and whether such a call is denied.
+    /// The first one that is NULL decides, before any state is read.
+    fn nullable(&self) -> Vec<(usize, &Arg, bool)> {
+        self.args.iter().enumerate().filter_map(|(i, a)| match a.on_null? {
+            OnNull::Never => None,
+            rule => Some((i, a, rule == OnNull::Deny)),
+        }).collect()
+    }
+
+    /// Reference meaning of the policy on concrete values, by SMT name.
+    pub fn denies(&self, values: &BTreeMap<String, u64>) -> bool {
+        if let Some((_, _, deny)) = self.nullable().into_iter().find(|(_, a, _)| values[&format!("n_{}", a.name)] == 0) {
+            return deny;
+        }
+        let st = self.state.iter().map(|s| (s.name.as_str(), (s.ty, values[&format!("s_{}", s.name)]))).collect();
         let none = BTreeMap::new();
         let preds = self.predicates.iter().map(|p| (p.id.as_str(), p.expr.eval(&st, &none))).collect();
         self.deny.eval(&st, &preds)
@@ -41,6 +55,9 @@ int shieldsmith_shield(__u64 *ctx)
 	__u64 p;
 	int ret = 0;
 ", self.cve, self.hash(), self.hook);
+        for (i, _, deny) in self.nullable() {
+            o += &format!("\tif (!ctx[{i}])\n\t\treturn {};\n", if deny { format!("-{errno}") } else { "0".into() });
+        }
         for s in &self.state {
             let n = format!("s_{}", s.name);
             match &s.from {
@@ -74,8 +91,27 @@ int shieldsmith_shield(__u64 *ctx)
     fn policy_defs(&self) -> Vec<(String, String, String)> {
         let t = self.types();
         let mut out: Vec<_> = self.predicates.iter().map(|p| (format!("p_{}", p.id), "Bool".to_string(), p.expr.smt(&t))).collect();
-        out.push(("policy_deny".into(), "Bool".into(), self.deny.smt(&t)));
+        let deny = self.nullable().iter().rev().fold(self.deny.smt(&t), |inner, (_, a, deny)| format!("(ite (= n_{} {NULL}) {deny} {inner})", a.name));
+        out.push(("policy_deny".into(), "Bool".into(), deny));
         out
+    }
+
+    /// `e`, a formula over state, limited to calls where that state exists.
+    fn with_args(&self, e: String) -> String {
+        self.nullable().iter().fold(e, |e, (_, a, _)| format!("(and (distinct n_{} {NULL}) {e})", a.name))
+    }
+
+    /// Calls allowed because an argument is NULL.
+    fn null_allowed(&self) -> String {
+        self.nullable().iter().rev().fold("false".into(), |inner, (_, a, deny)| format!("(ite (= n_{} {NULL}) {} {inner})", a.name, !deny))
+    }
+
+    fn null_assumptions(&self) -> Vec<Value> {
+        self.nullable().iter().map(|(_, a, deny)| json!({"id": format!("null_{}", a.name), "critical": true, "statement": if *deny {
+            format!("no normal use calls {} with {} NULL; such calls are denied", self.hook, a.name)
+        } else {
+            format!("no attack calls {} with {} NULL; such calls are allowed unchecked", self.hook, a.name)
+        }})).collect()
     }
 
     /// The formal model in the checker's input form. Attack, permitted and
@@ -84,6 +120,9 @@ int shieldsmith_shield(__u64 *ctx)
         let t = self.types();
         let mut fields = serde_json::Map::new();
         let mut define: Vec<(String, String, String)> = vec![];
+        for (_, a, _) in self.nullable() {
+            fields.insert(format!("n_{}", a.name), json!([a.name]));
+        }
         for s in &self.state {
             let w = s.ty.bits();
             let sort = format!("(_ BitVec {w})");
@@ -109,11 +148,12 @@ int shieldsmith_shield(__u64 *ctx)
             "cve": self.cve,
             "hook": format!("lsm/{}", self.hook),
             "args": self.args.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
-            "nonnull": self.args.iter().filter(|a| a.pointer).map(|a| a.name.clone()).collect::<Vec<_>>(),
+            "nonnull": self.args.iter().filter(|a| a.on_null == Some(OnNull::Never)).map(|a| a.name.clone()).collect::<Vec<_>>(),
             "fields": fields,
             "define": define,
-            "attack": self.attack.smt(&t),
-            "benign": format!("(or {} false)", permit.join(" ")),
+            "attack": self.with_args(self.attack.smt(&t)),
+            "benign": format!("(or {} {})", self.with_args(format!("(or {} false)", permit.join(" "))), self.null_allowed()),
+            "assumptions": self.null_assumptions(),
         })
     }
 
@@ -122,7 +162,8 @@ int shieldsmith_shield(__u64 *ctx)
     }
 
     fn state_decls(&self) -> String {
-        self.state.iter().map(|s| format!("(declare-const s_{} (_ BitVec {}))\n", s.name, s.ty.bits())).collect::<String>()
+        self.nullable().iter().map(|(_, a, _)| format!("(declare-const n_{} (_ BitVec 64))\n", a.name)).collect::<String>()
+            + &self.state.iter().map(|s| format!("(declare-const s_{} (_ BitVec {}))\n", s.name, s.ty.bits())).collect::<String>()
             + &self.policy_defs().iter().map(|(n, s, b)| format!("(define-fun {n} () {s} {b})\n")).collect::<String>()
     }
 
@@ -132,12 +173,13 @@ int shieldsmith_shield(__u64 *ctx)
         let t = self.types();
         let d = self.state_decls();
         let q = |e: String| format!("{d}(assert {e})\n(check-sat)\n");
+        let attack = self.with_args(self.attack.smt(&t));
         let mut out = vec![
-            ("some input is an attack".to_string(), q(self.attack.smt(&t)), "sat"),
-            ("every attack input is denied".into(), q(format!("(and {} (not policy_deny))", self.attack.smt(&t))), "unsat"),
+            ("some input is an attack".to_string(), q(attack.clone()), "sat"),
+            ("every attack input is denied".into(), q(format!("(and {attack} (not policy_deny))")), "unsat"),
         ];
         for p in &self.permit {
-            let w = p.when.smt(&t);
+            let w = self.with_args(p.when.smt(&t));
             out.push((format!("permitted use {} is possible", p.id), q(w.clone()), "sat"));
             out.push((format!("permitted use {} is never denied", p.id), q(format!("(and {w} policy_deny)")), "unsat"));
         }
@@ -149,18 +191,18 @@ int shieldsmith_shield(__u64 *ctx)
     pub fn undeclared_denial_script(&self) -> String {
         let t = self.types();
         let permit: Vec<String> = self.permit.iter().map(|p| p.when.smt(&t)).collect();
-        format!("{}(assert (and policy_deny (not {}) (not (or {} false))))\n(check-sat)\n", self.state_decls(), self.attack.smt(&t), permit.join(" "))
+        format!("{}(assert (and policy_deny (not {}) (not {})))\n(check-sat)\n", self.state_decls(), self.with_args(self.attack.smt(&t)), self.with_args(format!("(or {} false)", permit.join(" "))))
     }
 
     /// Sample inputs around every constant in the policy, chosen deterministically.
-    fn samples(&self, max: usize) -> Vec<BTreeMap<&str, u64>> {
-        let mut pool: BTreeMap<&str, Vec<u64>> = self.state.iter().map(|s| (s.name.as_str(), vec![0, 1, s.ty.mask(), s.ty.mask() >> 1])).collect();
+    fn samples(&self, max: usize) -> Vec<BTreeMap<String, u64>> {
+        let ty = self.sampled();
+        let mut pool: BTreeMap<&String, Vec<u64>> = ty.iter().map(|(n, t)| (n, vec![0, 1, t.mask(), t.mask() >> 1])).collect();
         for p in &self.predicates {
             for (v, c) in p.expr.consts() {
-                pool.get_mut(v).unwrap().extend([c, c.wrapping_add(1), c.wrapping_sub(1), !c]);
+                pool.get_mut(&format!("s_{v}")).unwrap().extend([c, c.wrapping_add(1), c.wrapping_sub(1), !c]);
             }
         }
-        let ty: BTreeMap<&str, Ty> = self.types();
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         (0..max).map(|_| {
             pool.iter().map(|(n, vals)| {
@@ -169,15 +211,21 @@ int shieldsmith_shield(__u64 *ctx)
                 x ^= x << 17;
                 // Favour the policy's own constants, so deep conjunctions are hit.
                 let i = if x & 1 == 0 && vals.len() > 4 { 4 + 4 * ((x >> 8) as usize % ((vals.len() - 4) / 4)) } else { (x >> 8) as usize % vals.len() };
-                (*n, vals[i] & ty[n].mask())
+                ((*n).clone(), vals[i] & ty[*n].mask())
             }).collect()
         }).collect()
+    }
+
+    /// Every constant the policy depends on, by SMT name.
+    fn sampled(&self) -> BTreeMap<String, Ty> {
+        self.state.iter().map(|s| (format!("s_{}", s.name), s.ty))
+            .chain(self.nullable().iter().map(|(_, a, _)| (format!("n_{}", a.name), Ty::Ptr))).collect()
     }
 
     /// Script that is all "unsat" iff the emitted SMT and the reference
     /// evaluator agree on `n` sampled inputs. Also returns how many were denied.
     pub fn agreement_script(&self, n: usize) -> (String, usize) {
-        let ty = self.types();
+        let ty = self.sampled();
         let mut s = self.state_decls();
         let mut denied = 0;
         for v in self.samples(n) {
@@ -185,7 +233,7 @@ int shieldsmith_shield(__u64 *ctx)
             denied += d as usize;
             s += "(push)\n";
             for (k, x) in &v {
-                s += &format!("(assert (= s_{k} (_ bv{x} {})))\n", ty[k].bits());
+                s += &format!("(assert (= {k} (_ bv{x} {})))\n", ty[k].bits());
             }
             s += &format!("(assert (distinct policy_deny {d}))\n(check-sat)\n(pop)\n");
         }

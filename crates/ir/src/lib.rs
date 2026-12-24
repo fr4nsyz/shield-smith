@@ -34,7 +34,20 @@ pub enum Known<T> {
 pub struct Arg {
     pub name: String,
     pub pointer: bool,
+    /// Stated for exactly the pointers the state is read through.
+    pub on_null: Option<OnNull>,
 }
+
+/// What a call with a NULL argument means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OnNull {
+    /// The kernel never does it (an assumption).
+    Never,
+    Allow,
+    Deny,
+}
+
+const ON_NULL: [(&str, OnNull); 3] = [("never", OnNull::Never), ("allow", OnNull::Allow), ("deny", OnNull::Deny)];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Source {
@@ -273,7 +286,8 @@ impl Spec {
             privileges: r.known(&v["privileges"], "privileges", |r, x| r.text(x, "privileges")),
             hook: r.ident(&v["hook"], "hook"),
             args: r.list(&v["args"], "args", 1, |r, x, at| {
-                let o = r.object(x, at, &["name", "kind"])?;
+                let keys: &[&str] = if x.get("null").is_some() { &["name", "kind", "null"] } else { &["name", "kind"] };
+                let o = r.object(x, at, keys)?;
                 let pointer = match o.get("kind").and_then(|k| k.as_str()) {
                     Some("pointer") => true,
                     Some("scalar") => false,
@@ -282,7 +296,14 @@ impl Spec {
                         false
                     }
                 };
-                Some(Arg { name: r.ident(&x["name"], at), pointer })
+                let on_null = o.get("null").and_then(|n| {
+                    let rule = ON_NULL.iter().find(|m| *n == m.0).map(|m| m.1);
+                    if rule.is_none() {
+                        r.bad(at, "null must be \"never\", \"allow\" or \"deny\"");
+                    }
+                    rule
+                });
+                Some(Arg { name: r.ident(&x["name"], at), pointer, on_null })
             }),
             state: r.list(&v["state"], "state", 1, |r, x, at| {
                 r.object(x, at, &["name", "type", "from"])?;
@@ -442,6 +463,14 @@ impl Spec {
                 },
             }
         }
+        for a in &self.args {
+            let followed = self.state.iter().any(|s| matches!(&s.from, Source::Arg(n, hops) if *n == a.name && !hops.is_empty()));
+            match a.on_null {
+                None if followed => r.bad("args", format!("{:?} is read through, so \"null\" must say what a call without it means: \"never\", \"allow\" or \"deny\"", a.name)),
+                Some(_) if !followed => r.bad("args", format!("{:?} is not read through, so \"null\" has no meaning for it", a.name)),
+                _ => {}
+            }
+        }
         let types = self.types();
         let preds: Vec<&str> = self.predicates.iter().map(|p| p.id.as_str()).collect();
         for p in &self.predicates {
@@ -505,7 +534,13 @@ impl Spec {
             "vulnerable_operation": {"summary": self.operation, "file": self.file, "function": self.function, "evidence": self.operation_evidence},
             "privileges": known(&self.privileges, |v| json!(v)),
             "hook": self.hook,
-            "args": self.args.iter().map(|a| json!({"name": a.name, "kind": if a.pointer { "pointer" } else { "scalar" }})).collect::<Vec<_>>(),
+            "args": self.args.iter().map(|a| {
+                let mut v = json!({"name": a.name, "kind": if a.pointer { "pointer" } else { "scalar" }});
+                if let Some(rule) = a.on_null {
+                    v["null"] = json!(ON_NULL.iter().find(|m| m.1 == rule).unwrap().0);
+                }
+                v
+            }).collect::<Vec<_>>(),
             "state": self.state.iter().map(|s| json!({"name": s.name, "type": s.ty.name(), "from": match &s.from {
                 Source::CurrentUid => json!({"current": "uid"}),
                 Source::Arg(a, hops) => Value::Array(std::iter::once(json!(a)).chain(hops.iter().map(|h| json!([h.0, h.1]))).collect()),

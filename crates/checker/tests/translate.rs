@@ -87,6 +87,30 @@ fn wrong_translations_are_mismatches() {
 }
 
 #[test]
+fn null_arguments_follow_the_specification() {
+    for (rule, ret, other) in [("allow", "0", "-13"), ("deny", "-13", "0")] {
+        let mut v = base();
+        v["args"][1]["null"] = json!(rule);
+        let s = Spec::parse(&v).unwrap();
+        let check = format!("\tif (!ctx[1])\n\t\treturn {ret};\n");
+        let c = s.to_c();
+        assert_eq!(c.matches(&check).count(), 1, "{c}");
+        let run = |c: &str| checker::translate::validate(&compile(c), &s, INC)["status"].clone();
+        assert_eq!(run(&c), "equivalent", "{rule}");
+        assert_eq!(run(&c.replace(&check, "")), "mismatch", "{rule}: no NULL check");
+        assert_eq!(run(&c.replace(&check, &check.replace(ret, other))), "mismatch", "{rule}: the opposite");
+        let r = checker::verify(&compile(&c), &s.to_model(), INC).unwrap();
+        for o in ["attack_denied", "benign_allowed"] {
+            assert_eq!(obligation(&r, o), "proved", "{rule} {o}");
+        }
+        let a = r["assumptions"].as_array().unwrap().iter().find(|a| a["id"] == "null_msg").expect("no assumption for msg");
+        assert_eq!(a["critical"], true);
+        let (script, _) = s.agreement_script(128);
+        assert!(checker::z3(&script).unwrap().lines().all(|l| l == "unsat"), "{rule}: evaluator disagrees");
+    }
+}
+
+#[test]
 fn unsupported_instructions_are_not_a_pass() {
     // The first 64-bit register move becomes an instruction the model lacks.
     for (what, op, off) in [("byte swap", 0xd7u8, 0u8), ("sign-extending move", 0xbf, 8), ("atomic", 0xdb, 0), ("undefined opcode", 0xff, 0), ("long jump", 0x06, 0)] {
@@ -176,6 +200,8 @@ fn every_operator_means_the_same_in_smt_c_and_the_evaluator() {
     let run = |ty: &str, op: &str, n: Value| {
         let mut v = base();
         let from = if ty == "s32" || ty == "u32" { json!(["msg", ["msghdr", "msg_flags"]]) } else { json!(["sock", ["socket", "sk"], ["sock", "sk_protocol"]]) };
+        let unread = if from[0] == "msg" { 0 } else { 1 };
+        v["args"][unread].as_object_mut().unwrap().remove("null");
         v["state"] = json!([{"name": "x", "type": ty, "from": from}, {"name": "uid", "type": "u32", "from": {"current": "uid"}}]);
         v["predicates"] = json!([{"id": "p", "description": "d", "expr": [op, "x", {ty: n}], "evidence": ["af_inet6"]},
                                  {"id": "user", "description": "d", "expr": ["ge", "uid", {"u32": 1000}], "evidence": ["af_inet6"]}]);

@@ -13,7 +13,7 @@ pub mod seccomp;
 pub mod translate;
 
 use serde_json::{Value as Json, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -274,8 +274,8 @@ struct State {
     /// and `value` (its 8-byte value). Maps are never merged: a merged model
     /// would find in one map what the program stored in another.
     maps: BTreeMap<String, (String, String)>,
-    /// This path executed at least one atomic BPF_NOEXIST claim.
-    claimed: bool,
+    /// Maps this path made an atomic BPF_NOEXIST claim in.
+    claims: BTreeSet<String>,
 }
 
 /// Read `n` stack bytes at `o` as an (8n)-bit term, or None if any is unset.
@@ -292,7 +292,7 @@ pub struct Path {
     r0: String,
     trace: Vec<usize>,
     reads: Vec<Read>,
-    claimed: bool,
+    claims: BTreeSet<String>,
 }
 
 fn size_of(op: u8) -> usize {
@@ -343,7 +343,7 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<
         trace: vec![],
         reads: vec![],
         maps,
-        claimed: false,
+        claims: BTreeSet::new(),
     };
     let mut work = vec![(0usize, init)];
     let mut steps = 0;
@@ -520,7 +520,7 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<
             if cls == 5 || cls == 6 {
                 if op == 0x95 {
                     let r0 = scalar(st.regs.get(&0), "r0 at exit", pc)?;
-                    done.push(Path { conds: st.pc_conds, r0: r0.smt(32), trace: st.trace, reads: st.reads, claimed: st.claimed });
+                    done.push(Path { conds: st.pc_conds, r0: r0.smt(32), trace: st.trace, reads: st.reads, claims: st.claims });
                     break;
                 }
                 if op == 0x85 {
@@ -639,7 +639,7 @@ fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
                 let set_p = format!("(store {present} {key} true)");
                 let set_v = format!("(store {value} {key} {newval})");
                 if flags == 1 {
-                    st.claimed = true;
+                    st.claims.insert(map.clone());
                 }
                 let (ret, pres, val) = match flags {
                     1 => (
@@ -918,12 +918,23 @@ fn model(obj: &str, spec: &Json, inc: &str, any_layout: bool) -> R<Model> {
         }
     }
     let maps = maps_used(&insns);
-    let spec_map = match (spec["map"].as_str(), &maps[..]) {
+    // The author of a lock shield chooses its map names. The slot the spec
+    // describes is the one the shield claims.
+    let claimed = if maps.len() > 1 && spec["map"].is_null() && spec["pattern"] == "lock" {
+        let claims: BTreeSet<String> = run(&insns, &mut Sym::default(), &args, None)?.into_iter().flat_map(|p| p.claims).collect();
+        if claims.len() > 1 {
+            return Err(format!("the program claims slots in more than one map: {}", claims.into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        claims.into_iter().next()
+    } else {
+        None
+    };
+    let spec_map = match (spec["map"].as_str().or(claimed.as_deref()), &maps[..]) {
         (Some(m), _) if maps.iter().any(|x| x == m) => Some(m),
         (Some(m), _) => return Err(format!("the program does not use map {m}, which the spec describes")),
         (None, [one]) => Some(one.as_str()),
         (None, []) => None,
-        (None, _) if ["attack", "benign"].iter().any(|k| spec[*k].as_str().is_some_and(|e| e.contains("map_"))) => {
+        (None, _) if spec["pattern"] != "lock" && ["attack", "benign"].iter().any(|k| spec[*k].as_str().is_some_and(|e| e.contains("map_"))) => {
             return Err(format!("the spec must say which map it describes: {}", maps.join(", ")));
         }
         (None, _) => None,
@@ -1011,7 +1022,7 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
     // "attack_denied" is a property of the paths that actually take the atomic
     // claim, not of paths that return early (wrong family, not an alg socket).
     let is_lock = spec.get("pattern").and_then(|p| p.as_str()) == Some("lock");
-    let claim_paths = paths.iter().filter(|p| p.claimed).count();
+    let claim_paths = paths.iter().filter(|p| !p.claims.is_empty()).count();
 
     let mut results = Vec::new();
     for aname in ["none", "spec_fields_readable"] {
@@ -1026,7 +1037,7 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
             // claim path, else "proved" would be empty (no claim, or claim
             // unreachable under the attack).
             if oname == "attack_denied" && is_lock {
-                let claims: Vec<&Path> = paths.iter().filter(|p| p.claimed).collect();
+                let claims: Vec<&Path> = paths.iter().filter(|p| !p.claims.is_empty()).collect();
                 let feasible = exists(&parallel(&claims, |p| check(&prelude, &p.conds, &p.r0, &assumptions(aname, p), "attack", &[]))?);
                 if feasible != "ok" {
                     results.push(json!({"assume": aname, "obligation": oname, "status": feasible,
@@ -1035,7 +1046,7 @@ pub fn verify(obj: &str, spec: &Json, inc: &str) -> R<Json> {
                 }
             }
             // On a lock, a path that claims nothing is not a lock failure.
-            let relevant: Vec<&Path> = paths.iter().filter(|p| oname != "attack_denied" || !is_lock || p.claimed).collect();
+            let relevant: Vec<&Path> = paths.iter().filter(|p| oname != "attack_denied" || !is_lock || !p.claims.is_empty()).collect();
             let answers = parallel(&relevant, |p| {
                 check(&prelude, &p.conds, &p.r0, &assumptions(aname, p), &format!("(and {pre} {neg})"), &show)
             })?;

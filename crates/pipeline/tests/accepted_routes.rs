@@ -27,7 +27,6 @@ F e bug a.c 15
 N - r
 ").unwrap();
     let shield = d.join("in.bpf.c");
-    fs::write(&shield, "__attribute__((section(\"lsm/socket_sendmsg\"), used)) int s(void *c) { return 0; }\n// SEC(\"lsm/socket_sendmsg\")\n").unwrap();
     let run = |review: Value, legacy: Value| {
         let case = json!({"cve": "CVE-2026-53362", "ir": ir, "review": review, "coverage": {"targets": [["a.c", "bug"]], "accepted": legacy}});
         fs::write(d.join("case.json"), case.to_string()).unwrap();
@@ -38,11 +37,16 @@ N - r
         c["status"].as_str().unwrap().to_string()
     };
     let review = |hash: &str, route: &str| json!({"spec_sha256": hash, "by": "test", "accepted_routes": [{"route": route, "reason": "r"}]});
+    // A program at side_door would cover the open route, if a comment counted.
+    fs::write(&shield, "// SEC(\"lsm/socket_sendmsg\") SEC(\"fmod_ret/side_door\")\n__attribute__((section(\"lsm/socket_sendmsg\"), used)) int s(void *c) { return 0; }\n").unwrap();
+    assert_eq!(run(Value::Null, Value::Null), "failed", "hook named only in a comment");
+    fs::write(&shield, "__attribute__((section(\"lsm/socket_sendmsg\"), used)) int s(void *c) { return 0; }\n").unwrap();
     assert_eq!(run(Value::Null, Value::Null), "failed");
     assert_eq!(run(Value::Null, json!([{"route": "", "reason": "r"}])), "failed", "acceptance without a review");
     assert_eq!(run(review(&hash, "side_door"), Value::Null), "passed", "reviewed whole route");
     assert_eq!(run(review(&hash, ""), Value::Null), "failed", "empty route");
     assert_eq!(run(review(&hash, "side"), Value::Null), "failed", "part of a route");
     assert_eq!(run(review("0", "side_door"), Value::Null), "failed", "review of another specification");
+
     fs::remove_dir_all(d).unwrap();
 }

@@ -91,6 +91,9 @@ fn lock_shield(only: &str) {
         ("afalg", afalg, afalg_spec, vec![], "proved"),
         ("afalg_never_deny", afalg, afalg_spec, vec![("return -EBUSY;", "return 0;")], "refuted"),
         ("afalg_no_claim", afalg, afalg_spec, vec![("&skey, &tid, BPF_NOEXIST", "&skey, &tid, BPF_ANY")], "FAILED"),
+        ("afalg_no_claim_at_all", afalg, afalg_spec, vec![("&skey, &tid, BPF_NOEXIST", "&skey, &tid, BPF_ANY"); 2], "FAILED"),
+        // Two maps, named by its author.
+        ("afalg_recorded", "pipeline/runs/cve-2025-39964/20261220-020133/round-2/shield.bpf.c", afalg_spec, vec![], "proved"),
         ("reuse", reuse, reuse_spec, vec![], "proved"),
         ("reuse_never_deny", reuse, reuse_spec, vec![("ret = -EPERM;", "ret = 0;")], "refuted"),
     ];
@@ -145,6 +148,16 @@ fn lock_afalg_never_deny() {
 #[test]
 fn lock_afalg_no_claim() {
     lock_shield("afalg_no_claim");
+}
+
+#[test]
+fn lock_afalg_recorded() {
+    lock_shield("afalg_recorded");
+}
+
+#[test]
+fn lock_afalg_no_claim_at_all() {
+    lock_shield("afalg_no_claim_at_all");
 }
 
 #[test]

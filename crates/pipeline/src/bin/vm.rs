@@ -39,6 +39,12 @@ fn load(obj: &str) -> (bool, String) {
     }
 }
 
+/// bpftool shows a program's full name if it can read it from BTF, otherwise
+/// the 15 characters the kernel keeps.
+fn ours(shown: &str, functions: &[String]) -> bool {
+    functions.iter().any(|f| f == shown || f.chars().take(15).collect::<String>() == shown)
+}
+
 /// Names of loaded programs that came from this object, or None if unknown.
 /// The kernel frees programs a moment after the last reference goes.
 fn leftover(names: &[String]) -> Option<Vec<String>> {
@@ -46,7 +52,7 @@ fn leftover(names: &[String]) -> Option<Vec<String>> {
     for _ in 0..20 {
         let o = Command::new("bpftool").args(["-j", "prog", "show"]).output().ok().filter(|o| o.status.success())?;
         let all: Value = serde_json::from_slice(&o.stdout).ok()?;
-        left = all.as_array()?.iter().filter_map(|p| p["name"].as_str()).filter(|n| names.iter().any(|x| x == n)).map(String::from).collect();
+        left = all.as_array()?.iter().filter_map(|p| p["name"].as_str()).filter(|n| ours(n, names)).map(String::from).collect();
         if left.is_empty() {
             break;
         }
@@ -92,8 +98,7 @@ fn main() {
         "tests": a[2].rsplit('/').next(),
         "tests_sha256": sha(&a[2]),
     });
-    // The kernel keeps 15 characters of a program's name.
-    let names: Vec<String> = Object::read(&a[1]).map(|o| o.symbols.iter().filter(|s| s.func).map(|s| s.name.chars().take(15).collect()).collect()).unwrap_or_default();
+    let names: Vec<String> = Object::read(&a[1]).map(|o| o.symbols.iter().filter(|s| s.func).map(|s| s.name.clone()).collect()).unwrap_or_default();
 
     let baseline = tests(&a[2]);
     let _ = std::fs::remove_dir_all(PIN);
@@ -116,4 +121,17 @@ fn main() {
     }
     println!("{}", json!({"kernel": read("/proc/sys/kernel/osrelease"), "environment": environment, "load": {"ok": ok, "log": log},
                          "baseline": baseline, "shielded": shielded, "unload": unload, "bad_load": bad_load, "after": after}));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn our_programs_are_recognized_by_full_or_cut_name() {
+        let f = ["shieldsmith_shield".to_string()];
+        assert!(ours("shieldsmith_shield", &f), "as bpftool prints it, from BTF");
+        assert!(ours("shieldsmith_shi", &f), "as the kernel keeps it");
+        assert!(!ours("shieldsmith", &f));
+    }
 }

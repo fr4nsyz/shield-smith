@@ -34,10 +34,32 @@ fn bin(name: &str) -> String {
     repo().join("target/release").join(name).display().to_string()
 }
 
+/// Exit code for a verdict; 1 if there is none. Listed in pipeline/README.md.
+fn exit_code(status: &str) -> i32 {
+    match status.lines().next() {
+        Some("VERIFIED") => 0,
+        Some("REJECTED") => 3,
+        Some("UNVERIFIED") => 4,
+        Some("PARTIALLY_VERIFIED") => 5,
+        _ => 1,
+    }
+}
+
+/// Removes an earlier run's results, so that none can pass for this run's.
+fn clear(work: &Path) {
+    for f in ["status", "report.json", "summary.txt", "feedback.txt", "vm.json", "shield.o"] {
+        let p = work.join(f);
+        if p.exists() {
+            fs::remove_file(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        }
+    }
+}
+
 /// Runs every check; returns the content of work/status.
 fn check(case: &Path, shield: &Path, work: &Path) -> String {
     let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
     fs::create_dir_all(work).unwrap();
+    clear(work);
     let (s, w) = (shield.display().to_string(), work.display().to_string());
     let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "prepare", &case.display().to_string(), &s, &w]);
     if !ok {
@@ -57,8 +79,6 @@ fn check(case: &Path, shield: &Path, work: &Path) -> String {
         let line = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or("null");
         fs::write(work.join("vm.json"), line).unwrap();
     }
-    // A reused work directory may still hold the last run's verdict.
-    let _ = fs::remove_file(work.join("status"));
     let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "report", &case.display().to_string(), &w]);
     if !ok {
         panic!("report failed: {out}");
@@ -67,14 +87,15 @@ fn check(case: &Path, shield: &Path, work: &Path) -> String {
     fs::read_to_string(work.join("status")).unwrap_or_default()
 }
 
-fn build(case: &Path, work: &Path) {
+fn build(case: &Path, work: &Path) -> String {
+    clear(work);
     let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
     let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "compile", &case.display().to_string(), &work.display().to_string()]);
     if !ok {
         eprint!("{out}");
         std::process::exit(1);
     }
-    check(case, &work.join("shield.bpf.c"), work);
+    check(case, &work.join("shield.bpf.c"), work)
 }
 
 /// A fresh writer session: no tools, no user settings, CLAUDE.md or memory, run from an empty directory.
@@ -93,7 +114,7 @@ fn writer(prompt: &str, scratch: &Path) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
 }
 
-fn run_loop(case: &Path, rounds: usize) {
+fn run_loop(case: &Path, rounds: usize) -> i32 {
     let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
     let (ok, base) = shell(&bvm, &[&bin("shieldsmith"), "prompt", &case.display().to_string()]);
     if !ok {
@@ -106,6 +127,7 @@ fn run_loop(case: &Path, rounds: usize) {
     let mut prompt = base.clone();
     let mut last_sig = String::new();
     let mut verdict = "REJECTED: round limit";
+    let mut code = exit_code("REJECTED");
     for r in 1..=rounds {
         let dir = run.join(format!("round-{r}"));
         fs::create_dir_all(&dir).unwrap();
@@ -113,14 +135,16 @@ fn run_loop(case: &Path, rounds: usize) {
         eprintln!("[{name}] round {r}: writer");
         let reply = writer(&prompt, &scratch);
         fs::write(dir.join("reply.md"), &reply).unwrap();
-        let Some(code) = fenced(&reply, "c") else {
+        let Some(source) = fenced(&reply, "c") else {
             verdict = "stopped: writer gave no code";
+            code = 1;
             break;
         };
         let shield = dir.join("shield.bpf.c");
-        fs::write(&shield, &code).unwrap();
+        fs::write(&shield, &source).unwrap();
         eprintln!("[{name}] round {r}: checks");
         let status = check(case, &shield, &dir);
+        code = exit_code(&status);
         let mut lines = status.lines();
         let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
         // Unchecked layers are not the writer's to fix, so only a rejection goes back to it.
@@ -140,10 +164,11 @@ fn run_loop(case: &Path, rounds: usize) {
         }
         last_sig = sig;
         let feedback = fs::read_to_string(dir.join("feedback.txt")).unwrap_or_default();
-        prompt = format!("{base}\n\nYour previous shield:\n```c\n{code}```\n\nIndependent checks ran it on a real kernel and reported:\n\n{feedback}Fix the shield. Reply in the same format.");
+        prompt = format!("{base}\n\nYour previous shield:\n```c\n{source}```\n\nIndependent checks ran it on a real kernel and reported:\n\n{feedback}Fix the shield. Reply in the same format.");
     }
     fs::write(run.join("verdict.txt"), format!("{verdict}\n")).unwrap();
     println!("{name}: {verdict}\n{}", run.display());
+    code
 }
 
 /// First fenced block in the reply with the given language tag.
@@ -211,10 +236,10 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("check") if a.len() == 5 => {
-            check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]));
+            std::process::exit(exit_code(&check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]))));
         }
-        Some("build") if a.len() == 4 => build(&abs(&a[2]), &abs(&a[3])),
-        Some("loop") if a.len() >= 3 => run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4)),
+        Some("build") if a.len() == 4 => std::process::exit(exit_code(&build(&abs(&a[2]), &abs(&a[3])))),
+        Some("loop") if a.len() >= 3 => std::process::exit(run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4))),
         Some("spec") if a.len() >= 3 => run_spec(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(3)),
         _ => {
             eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | build <case> <work> | loop <case> [rounds] | spec <case> [rounds]");

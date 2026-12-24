@@ -30,6 +30,8 @@ driver/target/release/shieldsmith-driver check pipeline/cases/<cve> <shield.bpf.
 driver/target/release/shieldsmith-driver loop pipeline/cases/<cve> [rounds]
 ```
 
+`build`, `check` and `loop` exit with 0 only for `VERIFIED`: 3 is `REJECTED`, 4 `UNVERIFIED`, 5 `PARTIALLY_VERIFIED`, and anything else means there is no verdict. `build` and `check` first delete earlier results from the work directory.
+
 `SHIELDSMITH_TEST_VM` overrides the case's `test_vm`.
 
 ## A case
@@ -40,7 +42,7 @@ driver/target/release/shieldsmith-driver loop pipeline/cases/<cve> [rounds]
 - `expect`: the result each test must give with the shield loaded.
 - `attack`: which of those tests are the attack. If the attack is already refused without the shield, that test is reported as "not observable" rather than passed.
 - `ir`: path to the typed specification ([format](../docs/specification.md)). Needed for `build`, and for a `VERIFIED` verdict.
-- `spec`: optional, path to a hand-written SMT spec. Without `ir` it is the spec for the z3 check. With `ir` it is a second opinion, reported as "independent spec" and needed for `VERIFIED`. For a shield with several maps, `map` names the one the spec describes.
+- `spec`: optional, path to a hand-written SMT spec. Without `ir` it is the spec for the z3 check. With `ir` it is a second opinion, reported as "independent spec" and needed for `VERIFIED`. A lock spec describes the map the shield claims a slot in; for any other shield with several maps, `map` names the one.
 - `attack_paths`: for each attack path in the specification, the behavior tests that exercise it.
 - `review`: `{"spec_sha256": ..., "by": ..., "accepted_assumptions": [...], "accepted_routes": [{"route": ..., "reason": ...}]}`, filled in by the person who reviewed the specification. The hash is in the report; editing the specification voids the review. `accepted_routes` are bypass routes judged unable to carry the attack, each spelled in full as the report prints it; run the checks again after adding one.
 - `coverage.targets`: optional `[[file, function], ...]`, the bug sites for the coverage check. Default: the functions the fix diff changes.

@@ -36,9 +36,11 @@ fn tail(s: &str, n: usize) -> String {
     l[l.len().saturating_sub(n)..].join("\n")
 }
 
-/// Hooks named in SEC("...") of the shield source.
-fn sections(src: &str) -> Vec<String> {
-    src.split("SEC(\"").skip(1).filter_map(|s| s.split('"').next()).map(String::from).collect()
+/// Sections of the compiled object that hold code. The source would not do:
+/// it can name hooks in comments.
+fn sections(obj: &Path) -> Vec<String> {
+    checker::elf::Object::read(&obj.display().to_string())
+        .map(|o| o.programs().into_iter().map(|(_, s)| s.name.clone()).collect()).unwrap_or_default()
 }
 
 fn include_dir() -> PathBuf {
@@ -82,9 +84,9 @@ fn compile(case_dir: &Path, work: &Path) -> bool {
     }
 }
 
-fn logic(obj: &Path, src: &str, model: &Value) -> Value {
+fn logic(obj: &Path, model: &Value) -> Value {
     let hook = model["hook"].as_str().unwrap_or("");
-    if !sections(src).iter().any(|s| s == hook) {
+    if !sections(obj).iter().any(|s| s == hook) {
         return json!({"status": "unchecked", "detail": format!("shield has no {hook} program, the only hook the spec describes")});
     }
     match checker::verify(obj.to_str().unwrap(), model, include_dir().to_str().unwrap()) {
@@ -131,7 +133,7 @@ fn prepare(case_dir: &Path, shield: &Path, work: &Path) {
     let run = |m: Option<Value>, none: &str| match m {
         _ if !ok => skipped.clone(),
         None => json!({"status": "unchecked", "detail": none}),
-        Some(m) => logic(&obj, &src, &m),
+        Some(m) => logic(&obj, &m),
     };
     write(&work.join("z3.json"), &run(main, "no usable spec for this case").to_string());
     write(&work.join("independent.json"), &independent.map_or(Value::Null, |m| run(Some(m), "")).to_string());
@@ -148,7 +150,7 @@ fn prepare(case_dir: &Path, shield: &Path, work: &Path) {
         "clang": tool_version("clang"), "z3": tool_version("z3"),
     }).to_string());
     let accepted = spec::accepted_routes(&case, sc["sha256"].as_str());
-    let cov = if ok { coverage(&case, &sections(&src), &accepted) } else { json!({"status": "skipped"}) };
+    let cov = if ok { coverage(&case, &sections(&obj), &accepted) } else { json!({"status": "skipped"}) };
     write(&work.join("coverage.json"), &cov.to_string());
 }
 

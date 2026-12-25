@@ -8,7 +8,7 @@ Given a Linux kernel CVE, generate a runtime shield (a BPF-LSM program), check i
 
 <sub>Click for the full-resolution video.</sub>
 
-A screen recording of the real pipeline for CVE-2025-39964 (AF_ALG), traced phase by phase on the architecture diagram: a shield is generated, compiled and kernel-verified, behavior-tested on a live node (round 1 fails, the counterexample is fed back, round 2 passes), proved over every input by the z3 checker, and reported.
+A screen recording of the real pipeline for CVE-2025-39964 (AF_ALG), traced phase by phase on the architecture diagram: a shield is generated, compiled and kernel-verified, behavior-tested on a live node (round 1 fails, the counterexample is fed back, round 2 passes), and reported. That run predates the case's spec, so its report lists z3 as unchecked; run on the same shield afterwards, the z3 checker proves every obligation.
 
 That end-to-end run took **2 minutes 48 seconds** wall clock, measured from the run log (`pipeline/runs/cve-2025-39964/20261220-020133`): CVE in, two shield-generation rounds (~160s of the total), with compile, kernel verify, behavior tests, and the report taking seconds. The video compresses the long waits.
 
@@ -73,6 +73,8 @@ The writer (an AI) is never trusted. Separate checks each answer one of the ques
 
 The checks and their rules come from a source other than the writer: the fix diff, a separate session, or a human. A writer that could edit the spec or tests could pass by weakening them.
 
+For stateless shields there is a second way in. An AI proposes a typed specification instead of code; the shield and the z3 model are both compiled from it, and the compiled bytecode is then proved to match it on every input. See [docs/specification.md](docs/specification.md) for the format, what each check does and does not show, and the verdict criteria.
+
 ## Architecture
 
 ```mermaid
@@ -97,32 +99,34 @@ flowchart LR
 | Behavior tests | Blocks the trigger, allows normal use, on real syscalls (1, 2) | Rust, hand-written per CVE; run with and without the shield | [casetests](crates/casetests) |
 | Unpatched test kernels | Can "blocks the attack" be observed at all? | Ubuntu 6.8.0-31 VM; v7.2 built with chosen fixes reverted | [pipeline/kernels](pipeline/kernels) |
 | z3 logic check | For every input: attack denied, normal allowed (1, 2) | Rust; probe reads, common helpers; models map state concretely and proves the lock pattern for stateful shields | [checker](crates/checker) |
-| Spec | What counts as attack and normal (4) | Hand-written JSON per CVE | `spec*.json` |
+| Spec | What counts as attack and normal (4) | Typed specification for stateless policies (one CVE so far); hand-written SMT for lock shields and as a second opinion | [ir](crates/ir), `ir.json`, `spec*.json` |
+| Translation check | Does the bytecode do what the specification says, on every input? | Stateless, single-program shields; anything else is reported as unsupported | [translate.rs](crates/checker/src/translate.rs) |
 | Coverage check | Can the attack reach the bug without the hook? (3) | Manual source tracing; known bypasses recorded per case and turned into behavior tests where possible | [cases](pipeline/cases) |
 | Feedback loop | Retry with the failures until it passes | Built: up to N rounds, stops on pass, repeated failure, or no code | [driver](driver/src/main.rs) |
-| Report | How far to trust the shield | Per check: passed, failed, unchecked, not observable | `summary.txt` per round |
+| Report | How far to trust the shield | Per check: passed, failed, unchecked, not observable, needs review. Overall: `VERIFIED`, `PARTIALLY_VERIFIED`, `UNVERIFIED`, `REJECTED` | `summary.txt` per round |
 
 Results of the first loop run: [pipeline/README.md](pipeline/README.md).
 
-The report gives one line per check, not a single score. A single score would hide checks that never ran.
+The report gives one line per check, not a single score. A single score would hide checks that never ran. The overall verdict is `VERIFIED` only if every mandatory check ran and passed; see [the criteria](docs/specification.md#verdicts).
 
 ### Stateful shields: the lock pattern
 
 Some bugs are races. The shield for one (CVE-2025-39964, concurrent AF_ALG writes; CVE-2026-52910, the reuseport check/attach race) guards a per-object slot with an atomic `BPF_NOEXIST` map update: the first caller claims the slot, a second caller is refused. The z3 check verifies these in two parts, both machine-checked:
 
-- **Per invocation.** The checker models the map concretely (two z3 arrays: which keys are set, and their values). On the paths that take the atomic claim, it proves that a slot already held by another thread is denied, and that a free slot or the owner itself is allowed. Restricting to the claim paths is what makes this a property of the shield's locking logic rather than of its socket classifier, which is a separate (coverage and behavior) concern.
+- **Per invocation.** The checker models each map concretely (two z3 arrays: which keys are set, and their values). On the paths that take the atomic claim, it proves that a slot already held by another thread is denied, and that a free slot or the owner itself is allowed. Restricting to the claim paths is what makes this a property of the shield's locking logic rather than of its socket classifier, which is a separate (coverage and behavior) concern.
 - **Across threads.** The lock pattern itself is proved once, independent of any shield: two distinct threads contending on one key, under every interleaving, with the atomic `BPF_NOEXIST` update the kernel provides. It proves mutual exclusion (the two never both enter), no deadlock on a free slot, and that a held slot denies the claimant.
 
 The link between the two is structural: the per-invocation proof only runs over paths that perform a `BPF_NOEXIST` claim, so a shield that does not implement the pattern fails rather than passing vacuously. Seeded breakages (a deny turned into an allow, `BPF_NOEXIST` weakened to `BPF_ANY`) are caught; see [the lock regression test](crates/checker/tests/mutants.rs).
 
-The one assumption this rests on is that `BPF_NOEXIST` is atomic, which the kernel guarantees for hash-map updates (a bucket lock). What sockets the shield chooses to guard (its `skcipher`/`aead` classifier) is not proved here; that is spec adequacy (point 4), checked by behavior and coverage.
+This rests on three assumptions. `BPF_NOEXIST` is atomic, which the kernel guarantees for hash-map updates (a bucket lock). The maps are hash maps with 8-byte keys. And the map is never full: if it is, a claim fails, and a shield that allows on that error is open. The checker does not prove the last two; the report lists them as critical. What sockets the shield chooses to guard (its `skcipher`/`aead` classifier) is not proved here; that is spec adequacy (point 4), checked by behavior and coverage.
 
 ### Known limits
 
 - **Indirect calls.** The kernel calls many functions through pointers (`sock->ops->sendmsg`), and a simple call graph misses those edges. That can produce a false "covered".
 - **Patched test kernel.** The current VM kernel already contains most of these fixes, so "blocks the real attack" often can't be observed. We need an unpatched test kernel.
 - **Spec quality.** The z3 result is only as good as the spec. Getting the spec right (point 4) is the open research problem.
-- **Checker model.** One program invocation at a time, over a single merged map. Merging all maps is sound for a for-all proof (it only adds reachable states), but imprecise. Concurrency is reasoned about only through the lock pattern, not by interleaving arbitrary shield code. Stateful shields outside the lock pattern are not yet covered formally.
+- **Checker model.** One program invocation at a time, and one program per section. Concurrency is reasoned about only through the lock pattern, not by interleaving arbitrary shield code. Stateful shields outside the lock pattern are not yet covered formally.
+- **Specification format.** Stateless rules only: no maps, locks, strings, bitfields or capabilities. Lock shields therefore have no typed specification and cannot get past `PARTIALLY_VERIFIED`.
 - **Missing output.** Some CVEs get no shield from the writer. The pipeline records that as a result.
 
 ## Reproduce the proofs
@@ -132,16 +136,17 @@ The one assumption this rests on is that `BPF_NOEXIST` is atomic, which the kern
 ./scripts/prove.sh
 ```
 
-`prove.sh` builds the checker and runs it on the four BPF-LSM shields in this tree (two stateless filters, two lock-pattern race shields) plus the seccomp filter, printing every z3 obligation. The seccomp proof needs only `z3`; the BPF proofs also need `clang` and `llvm-objcopy` (it looks in the usual LLVM install dirs) and `vmlinux.h`.
+`prove.sh` builds the checker and runs it on the four BPF-LSM shields in this tree (two stateless filters, two lock-pattern race shields) plus the seccomp filter, printing every z3 obligation. The seccomp proof needs only `z3`; the BPF proofs also need `clang` (it looks in the usual LLVM install dirs) and `vmlinux.h`.
 
-The verifier was tested against real shields from [Shirudo](https://github.com/shirudo-dev/shirudo). Its `vmlinux.h` and one of the test shields live in `third_party/shirudo`, which is not committed (its own license, and a 4 MB generated header). `scripts/setup.sh` clones it at a pinned commit. If that tree is unavailable, `prove.sh` still runs the seccomp proof, and you can point the checker's include dir at any recent kernel's `vmlinux.h` (`bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h`) to run the BPF proofs. The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
+The verifier was tested against real shields from [Shirudo](https://github.com/shirudo-dev/shirudo). Its `vmlinux.h` and one of the test shields live in `third_party/shirudo`, which is not committed (its own license, and a 4 MB generated header). `scripts/setup.sh` fetches it and the Linux v7.2 source that specifications cite (about 2 GB), both at pinned commits. If the Shirudo tree is unavailable, `prove.sh` still runs the seccomp proof, and you can point the checker's include dir at any recent kernel's `vmlinux.h` (`bpftool btf dump file /sys/kernel/btf/vmlinux format c > vmlinux.h`) to run the BPF proofs. The checker, pipeline and coverage crates build on any OS; the behavior-test binaries under `casetests` are Linux-only and run in the test VM.
 
 ## Layout
 
 - `docs/feasibility.md`: the full feasibility study, prior work, and obligations.
+- `docs/specification.md`: the typed specification, its checks, and the verdict criteria.
 - `docs/mechanisms.md`: the mechanisms (BPF-LSM, seccomp, and the roadmap) and the guarantee each carries.
 - `scripts/prove.sh`: reproduce every shield's z3 result.
-- `crates/`: Rust workspace, built in the build VM: `checker` (z3), `casetests` (behavior tests), `pipeline` (build-VM and test-VM halves).
+- `crates/`: Rust workspace, built in the build VM: `ir` (specification and its compilers), `checker` (z3, translation check), `casetests` (behavior tests), `pipeline` (build-VM and test-VM halves).
 - `driver/`: the host driver, standard library only.
 - `pipeline/`: cases, kernel patches, and loop runs.
 - `experiments/`: one folder per earlier experiment, each with its own README. The Python in them is the record of those experiments; the pipeline doesn't use it.

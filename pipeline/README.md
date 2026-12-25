@@ -24,9 +24,13 @@ limactl shell shieldsmith-build -- sh -c '. ~/.cargo/env && cd <repo> && cargo b
 
 # host
 (cd driver && cargo build --release --offline)
+driver/target/release/shieldsmith-driver build pipeline/cases/<cve> <work dir>          # shield from ir.json, then every check
+driver/target/release/shieldsmith-driver spec pipeline/cases/<cve> [rounds]             # AI drafts ir.json; writes ir.draft.json
 driver/target/release/shieldsmith-driver check pipeline/cases/<cve> <shield.bpf.c> <work dir>
 driver/target/release/shieldsmith-driver loop pipeline/cases/<cve> [rounds]
 ```
+
+`build`, `check` and `loop` exit with 0 only for `VERIFIED`: 3 is `REJECTED`, 4 `UNVERIFIED`, 5 `PARTIALLY_VERIFIED`, and anything else means there is no verdict. `build` and `check` first delete earlier results from the work directory.
 
 `SHIELDSMITH_TEST_VM` overrides the case's `test_vm`.
 
@@ -37,9 +41,11 @@ driver/target/release/shieldsmith-driver loop pipeline/cases/<cve> [rounds]
 - `tests`: the behavior test binary, from `crates/casetests`.
 - `expect`: the result each test must give with the shield loaded.
 - `attack`: which of those tests are the attack. If the attack is already refused without the shield, that test is reported as "not observable" rather than passed.
-- `spec`: optional, path to the spec for the z3 check. `spec_reviewed: false` marks a spec a person has not reviewed yet (the z3 results are labeled so).
+- `ir`: path to the typed specification ([format](../docs/specification.md)). Needed for `build`, and for a `VERIFIED` verdict.
+- `spec`: optional, path to a hand-written SMT spec. Without `ir` it is the spec for the z3 check. With `ir` it is a second opinion, reported as "independent spec" and needed for `VERIFIED`. A lock spec describes the map the shield claims a slot in; for any other shield with several maps, `map` names the one.
+- `attack_paths`: for each attack path in the specification, the behavior tests that exercise it.
+- `review`: `{"spec_sha256": ..., "by": ..., "accepted_assumptions": [...], "accepted_routes": [{"route": ..., "reason": ...}]}`, filled in by the person who reviewed the specification. The hash is in the report; editing the specification voids the review. `accepted_routes` are bypass routes judged unable to carry the attack, each spelled in full as the report prints it; run the checks again after adding one.
 - `coverage.targets`: optional `[[file, function], ...]`, the bug sites for the coverage check. Default: the functions the fix diff changes.
-- `coverage.accepted`: optional `[{"route": ..., "reason": ...}]`, bypass routes a person reviewed and judged unable to carry the attack. `route` matches a substring of the route as the report prints it.
 - `coverage.automatic`: set to `false` for a multiplexed-syscall sink (see below); the graph check is skipped and `manual_trace` is reported instead.
 - `coverage.manual_trace`: notes from tracing by hand, used only when `automatic` is false, otherwise kept for comparison.
 
@@ -53,6 +59,12 @@ The coverage check walks a call graph of the whole kernel (built once by `kernel
 
 The writer never sees the case file, tests or spec, only the failures they produce.
 
+## Verdicts
+
+`VERIFIED`, `PARTIALLY_VERIFIED`, `UNVERIFIED` or `REJECTED`: see [the criteria](../docs/specification.md#verdicts).
+
+In the test VM, each shield's tests run three times: before loading, with the shield, and after unloading it and then trying to load a deliberately invalid copy. An attack test counts only if the attack worked without the shield.
+
 ## Writer-loop results, 2026-12-20 (measured)
 
 At most 4 rounds per CVE, independent writer each round.
@@ -65,7 +77,7 @@ At most 4 rounds per CVE, independent writer each round.
 | CVE-2025-39964 AF_ALG | 2 | round 1: the sendmmsg route got past it, and a send before the key was set left a stale slot | On 6.8.0-31 (fix absent), it now denies the second writer on both the sendmsg and the sendmmsg route. The writer fixed the bypass from the test failure alone. |
 | CVE-2026-53362 IPv6 splice | 1 | nothing in the loop | Behavior tests pass. The z3 check was added after the loop; see below. |
 
-"pass" in `runs/*/*/verdict.txt` means that no check failed, not that the shield is proved. The summary in each round directory lists which checks were unchecked.
+These runs predate the verdicts above. "pass" in their `verdict.txt` means that no check failed, not that the shield is proved. The summary in each round directory lists which checks were unchecked.
 
 z3 on the IPv6 writer's shield, after the loop:
 - **Attack check, refuted.** The counterexample is a kernel-internal socket, which the shield exempts. Userspace can't splice into those, so this is a gap in the spec. The spec format can't yet say "user sockets only".
@@ -77,6 +89,7 @@ z3 on the IPv6 writer's shield, after the loop:
 - Hook arguments listed in the spec's `nonnull` are never NULL.
 - Pointers followed by the spec (for example `sock->sk`) are never NULL.
 - The previous BPF-LSM return value is 0, because only one shield is attached.
-- Map contents are unknown. A lookup may or may not find an entry.
+- Map contents before the call are unknown. A lookup may or may not find an entry.
+- Map updates never fail for lack of space, and every map is a hash map with 8-byte keys. Both are listed as critical in the report.
 
 Without the two NULL assumptions, z3 reported NULL-pointer counterexamples that cannot happen in the kernel.

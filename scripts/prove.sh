@@ -1,7 +1,7 @@
 #!/bin/sh
 # Reproduce shield-smith's formal (z3) results on the shields in this tree.
 # Builds the checker, runs it on each shield + spec, prints one line per
-# obligation. Needs clang, llvm-objcopy and z3 on PATH (or in a known LLVM dir).
+# obligation. Needs clang and z3 on PATH (or in a known LLVM dir).
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -9,15 +9,15 @@ cd "$root"
 inc="third_party/shirudo/upatches/kernel-cve"
 libbpf="third_party/shirudo/vendor/libbpf"
 
-# z3 is always needed. clang + llvm-objcopy are needed only for the BPF
+# z3 is always needed. clang is needed only for the BPF
 # shields; the seccomp proof does without them.
 command -v z3 >/dev/null 2>&1 || { echo "error: z3 not found on PATH"; exit 1; }
 for d in "" /opt/homebrew/opt/llvm/bin /usr/lib/llvm-*/bin /usr/local/opt/llvm/bin; do
     if [ -n "$d" ]; then PATH="$d:$PATH"; fi
-    command -v clang >/dev/null 2>&1 && command -v llvm-objcopy >/dev/null 2>&1 && break
+    command -v clang >/dev/null 2>&1 && break
 done
 have_clang=0
-command -v clang >/dev/null 2>&1 && command -v llvm-objcopy >/dev/null 2>&1 && have_clang=1
+command -v clang >/dev/null 2>&1 && have_clang=1
 
 echo "building checker..."
 cargo build --release -q -p checker
@@ -37,7 +37,7 @@ rc=0
 if [ ! -e "$inc/vmlinux.h" ] || [ "$have_clang" = 0 ]; then
     echo
     [ -e "$inc/vmlinux.h" ] || echo "note: $inc/vmlinux.h is absent; run scripts/setup.sh to fetch it."
-    [ "$have_clang" = 1 ] || echo "note: clang/llvm-objcopy not found; the BPF shield proofs need them."
+    [ "$have_clang" = 1 ] || echo "note: clang not found; the BPF shield proofs need them."
     echo "      skipping the BPF-LSM shield proofs; the seccomp proof below still runs."
     set --
 fi

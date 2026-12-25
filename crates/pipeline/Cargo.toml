@@ -13,5 +13,6 @@ path = "src/bin/vm.rs"
 
 [dependencies]
 checker = { path = "../checker" }
+ir = { path = "../ir" }
 kgraph = { path = "../kgraph" }
 serde_json.workspace = true

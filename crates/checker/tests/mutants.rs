@@ -68,8 +68,7 @@ fn copy_fail_mutants() {
 
 /// Regression: the two stateful lock shields prove, and seeded breakages fail.
 /// Guards the concrete-map model and the claim-path-restricted attack_denied.
-#[test]
-fn lock_shields() {
+fn lock_shield(only: &str) {
     let root = repo();
     let inc = root.join("third_party/shirudo/upatches/kernel-cve");
     let libbpf = root.join("third_party/shirudo/vendor/libbpf");
@@ -92,11 +91,16 @@ fn lock_shields() {
         ("afalg", afalg, afalg_spec, vec![], "proved"),
         ("afalg_never_deny", afalg, afalg_spec, vec![("return -EBUSY;", "return 0;")], "refuted"),
         ("afalg_no_claim", afalg, afalg_spec, vec![("&skey, &tid, BPF_NOEXIST", "&skey, &tid, BPF_ANY")], "FAILED"),
+        ("afalg_no_claim_at_all", afalg, afalg_spec, vec![("&skey, &tid, BPF_NOEXIST", "&skey, &tid, BPF_ANY"); 2], "FAILED"),
+        // Two maps, named by its author.
+        ("afalg_recorded", "pipeline/runs/cve-2025-39964/20261220-020133/round-2/shield.bpf.c", afalg_spec, vec![], "proved"),
         ("reuse", reuse, reuse_spec, vec![], "proved"),
         ("reuse_never_deny", reuse, reuse_spec, vec![("ret = -EPERM;", "ret = 0;")], "refuted"),
     ];
 
     let mut bad = vec![];
+    let cases: Vec<_> = cases.into_iter().filter(|c| c.0 == only).collect();
+    assert_eq!(cases.len(), 1, "{only}");
     for (name, src, spec_path, edits, want_ad) in cases {
         let mut s = std::fs::read_to_string(root.join(src)).unwrap();
         for (o, n) in &edits {
@@ -129,4 +133,39 @@ fn lock_shields() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn lock_afalg() {
+    lock_shield("afalg");
+}
+
+#[test]
+fn lock_afalg_never_deny() {
+    lock_shield("afalg_never_deny");
+}
+
+#[test]
+fn lock_afalg_no_claim() {
+    lock_shield("afalg_no_claim");
+}
+
+#[test]
+fn lock_afalg_recorded() {
+    lock_shield("afalg_recorded");
+}
+
+#[test]
+fn lock_afalg_no_claim_at_all() {
+    lock_shield("afalg_no_claim_at_all");
+}
+
+#[test]
+fn lock_reuse() {
+    lock_shield("reuse");
+}
+
+#[test]
+fn lock_reuse_never_deny() {
+    lock_shield("reuse_never_deny");
 }

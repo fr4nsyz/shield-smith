@@ -8,4 +8,5 @@ name = "shieldsmith-z3"
 path = "src/main.rs"
 
 [dependencies]
+ir = { path = "../ir" }
 serde_json.workspace = true

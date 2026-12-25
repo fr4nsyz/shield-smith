@@ -1,8 +1,9 @@
 //! Host driver: sequences the build VM, the test VM and the writer.
 //!
 //! check <case dir> <shield.bpf.c> <work dir>   run every check on one shield
+//! build <case dir> <work dir>                  generate the shield from the case's specification, then check it
 //! loop <case dir> [rounds]                     writer + checks until pass or stop
-//! spec <case dir> [rounds]                     spec author + validation; writes <case>/spec.draft.json
+//! spec <case dir> [rounds]                     spec author + validation; writes <case>/ir.draft.json
 //!
 //! Env: SHIELDSMITH_BUILD_VM (default shieldsmith-build); SHIELDSMITH_TEST_VM overrides the case's test_vm (default shieldsmith).
 
@@ -33,10 +34,32 @@ fn bin(name: &str) -> String {
     repo().join("target/release").join(name).display().to_string()
 }
 
+/// Exit code for a verdict; 1 if there is none. Listed in pipeline/README.md.
+fn exit_code(status: &str) -> i32 {
+    match status.lines().next() {
+        Some("VERIFIED") => 0,
+        Some("REJECTED") => 3,
+        Some("UNVERIFIED") => 4,
+        Some("PARTIALLY_VERIFIED") => 5,
+        _ => 1,
+    }
+}
+
+/// Removes an earlier run's results, so that none can pass for this run's.
+fn clear(work: &Path) {
+    for f in ["status", "report.json", "summary.txt", "feedback.txt", "vm.json", "shield.o"] {
+        let p = work.join(f);
+        if p.exists() {
+            fs::remove_file(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+        }
+    }
+}
+
 /// Runs every check; returns the content of work/status.
 fn check(case: &Path, shield: &Path, work: &Path) -> String {
     let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
     fs::create_dir_all(work).unwrap();
+    clear(work);
     let (s, w) = (shield.display().to_string(), work.display().to_string());
     let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "prepare", &case.display().to_string(), &s, &w]);
     if !ok {
@@ -56,9 +79,23 @@ fn check(case: &Path, shield: &Path, work: &Path) -> String {
         let line = out.lines().rev().find(|l| l.starts_with('{')).unwrap_or("null");
         fs::write(work.join("vm.json"), line).unwrap();
     }
-    let (_, out) = shell(&bvm, &[&bin("shieldsmith"), "report", &case.display().to_string(), &w]);
+    let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "report", &case.display().to_string(), &w]);
+    if !ok {
+        panic!("report failed: {out}");
+    }
     print!("{out}");
     fs::read_to_string(work.join("status")).unwrap_or_default()
+}
+
+fn build(case: &Path, work: &Path) -> String {
+    clear(work);
+    let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
+    let (ok, out) = shell(&bvm, &[&bin("shieldsmith"), "compile", &case.display().to_string(), &work.display().to_string()]);
+    if !ok {
+        eprint!("{out}");
+        std::process::exit(1);
+    }
+    check(case, &work.join("shield.bpf.c"), work)
 }
 
 /// A fresh writer session: no tools, no user settings, CLAUDE.md or memory, run from an empty directory.
@@ -77,7 +114,7 @@ fn writer(prompt: &str, scratch: &Path) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr)
 }
 
-fn run_loop(case: &Path, rounds: usize) {
+fn run_loop(case: &Path, rounds: usize) -> i32 {
     let bvm = vm("SHIELDSMITH_BUILD_VM", "shieldsmith-build");
     let (ok, base) = shell(&bvm, &[&bin("shieldsmith"), "prompt", &case.display().to_string()]);
     if !ok {
@@ -89,7 +126,8 @@ fn run_loop(case: &Path, rounds: usize) {
     let scratch = std::env::temp_dir().join(format!("shieldsmith-writer-{name}-{stamp}"));
     let mut prompt = base.clone();
     let mut last_sig = String::new();
-    let mut verdict = "stopped: round limit";
+    let mut verdict = "REJECTED: round limit";
+    let mut code = exit_code("REJECTED");
     for r in 1..=rounds {
         let dir = run.join(format!("round-{r}"));
         fs::create_dir_all(&dir).unwrap();
@@ -97,30 +135,40 @@ fn run_loop(case: &Path, rounds: usize) {
         eprintln!("[{name}] round {r}: writer");
         let reply = writer(&prompt, &scratch);
         fs::write(dir.join("reply.md"), &reply).unwrap();
-        let Some(code) = fenced(&reply, "c") else {
+        let Some(source) = fenced(&reply, "c") else {
             verdict = "stopped: writer gave no code";
+            code = 1;
             break;
         };
         let shield = dir.join("shield.bpf.c");
-        fs::write(&shield, &code).unwrap();
+        fs::write(&shield, &source).unwrap();
         eprintln!("[{name}] round {r}: checks");
         let status = check(case, &shield, &dir);
+        code = exit_code(&status);
         let mut lines = status.lines();
         let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
-        if res == "pass" {
-            verdict = "pass: no check failed";
+        // Unchecked layers are not the writer's to fix, so only a rejection goes back to it.
+        match res {
+            "VERIFIED" => verdict = "VERIFIED: every mandatory check passed",
+            "PARTIALLY_VERIFIED" => verdict = "PARTIALLY_VERIFIED: no check failed, some did not run or did not decide",
+            "UNVERIFIED" => verdict = "UNVERIFIED: no check failed, but nothing beyond compile and load passed",
+            "REJECTED" => {}
+            _ => verdict = "stopped: no report",
+        }
+        if res != "REJECTED" {
             break;
         }
         if sig == last_sig {
-            verdict = "stopped: same failures twice in a row";
+            verdict = "REJECTED: same failures twice in a row";
             break;
         }
         last_sig = sig;
         let feedback = fs::read_to_string(dir.join("feedback.txt")).unwrap_or_default();
-        prompt = format!("{base}\n\nYour previous shield:\n```c\n{code}```\n\nIndependent checks ran it on a real kernel and reported:\n\n{feedback}Fix the shield. Reply in the same format.");
+        prompt = format!("{base}\n\nYour previous shield:\n```c\n{source}```\n\nIndependent checks ran it on a real kernel and reported:\n\n{feedback}Fix the shield. Reply in the same format.");
     }
     fs::write(run.join("verdict.txt"), format!("{verdict}\n")).unwrap();
     println!("{name}: {verdict}\n{}", run.display());
+    code
 }
 
 /// First fenced block in the reply with the given language tag.
@@ -167,9 +215,9 @@ fn run_spec(case: &Path, rounds: usize) {
         let mut lines = status.lines();
         let (res, sig) = (lines.next().unwrap_or(""), lines.next().unwrap_or("").to_string());
         if res == "pass" {
-            fs::copy(dir.join("spec.json"), case.join("spec.draft.json")).unwrap();
-            fs::write(case.join("spec.draft.md"), format!("Drafted by a fresh AI session (run {}), validated mechanically, NOT reviewed by a person.\n\n{reply}", dir.strip_prefix(repo()).unwrap_or(&dir).display())).unwrap();
-            verdict = format!("pass: valid draft written to {}", case.join("spec.draft.json").display());
+            fs::copy(dir.join("spec.json"), case.join("ir.draft.json")).unwrap();
+            fs::write(case.join("ir.draft.md"), format!("Drafted by a fresh AI session (run {}), validated mechanically, NOT reviewed by a person.\n\n{reply}", dir.strip_prefix(repo()).unwrap_or(&dir).display())).unwrap();
+            verdict = format!("pass: valid draft written to {}", case.join("ir.draft.json").display());
             break;
         }
         if sig == last {
@@ -188,12 +236,13 @@ fn main() {
     let a: Vec<String> = std::env::args().collect();
     match a.get(1).map(String::as_str) {
         Some("check") if a.len() == 5 => {
-            check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]));
+            std::process::exit(exit_code(&check(&abs(&a[2]), &abs(&a[3]), &abs(&a[4]))));
         }
-        Some("loop") if a.len() >= 3 => run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4)),
+        Some("build") if a.len() == 4 => std::process::exit(exit_code(&build(&abs(&a[2]), &abs(&a[3])))),
+        Some("loop") if a.len() >= 3 => std::process::exit(run_loop(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(4))),
         Some("spec") if a.len() >= 3 => run_spec(&abs(&a[2]), a.get(3).and_then(|n| n.parse().ok()).unwrap_or(3)),
         _ => {
-            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | loop <case> [rounds] | spec <case> [rounds]");
+            eprintln!("usage: shieldsmith-driver check <case> <shield.bpf.c> <work> | build <case> <work> | loop <case> [rounds] | spec <case> [rounds]");
             std::process::exit(2);
         }
     }

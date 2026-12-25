@@ -1,0 +1,37 @@
+{
+ "schema_version": 1,
+ "cve": "CVE-2026-31431",
+ "source_tree": "7.2",
+ "affected": {"versions": {"unknown": "not stated in the CVE text"}, "configs": ["CONFIG_CRYPTO_USER_API_AEAD"]},
+ "vulnerable_operation": {"summary": "AEAD sockets accept spliced pages and later write into them", "file": "crypto/af_alg.c", "function": "af_alg_sendmsg", "evidence": ["splice_use"]},
+ "privileges": "none: AF_ALG sockets need no capability",
+ "hook": "socket_sendmsg",
+ "args": [{"name": "sock", "kind": "pointer", "null": "never"}, {"name": "msg", "kind": "pointer", "null": "never"}, {"name": "size", "kind": "scalar"}],
+ "state": [
+  {"name": "family", "type": "u16", "from": ["sock", ["socket", "sk"], ["sock", "__sk_common.skc_family"]]},
+  {"name": "flags", "type": "u32", "from": ["msg", ["msghdr", "msg_flags"]]}
+ ],
+ "predicates": [
+  {"id": "alg_socket", "description": "the socket is an AF_ALG socket", "expr": ["eq", "family", {"u16": 38}], "evidence": ["af_alg"]},
+  {"id": "splice_pages", "description": "the message carries spliced pages", "expr": ["any_bits", "flags", {"u32": "0x8000000"}], "evidence": ["msg_splice_pages"]}
+ ],
+ "attack": ["and", ["pred", "alg_socket"], ["pred", "splice_pages"]],
+ "deny": {"when": ["and", ["pred", "alg_socket"], ["pred", "splice_pages"]], "errno": "EACCES", "on_read_failure": "deny"},
+ "default": "allow",
+ "permit": [
+  {"id": "plain_send", "description": "AF_ALG sends without spliced pages", "when": ["not", ["pred", "splice_pages"]]},
+  {"id": "other_sockets", "description": "splicing into any other socket", "when": ["not", ["pred", "alg_socket"]]}
+ ],
+ "invariants": [{"id": "no_spliced_alg", "statement": "No spliced pages reach an AF_ALG socket", "predicates": ["alg_socket", "splice_pages"]}],
+ "attack_paths": [
+  {"id": "splice", "description": "splice into an AF_ALG request socket", "entry_points": ["splice", "sendfile"], "mitigation": "deny_rule", "evidence": ["splice_use"]},
+  {"id": "others", "description": "senders inside the kernel were not looked at", "entry_points": ["unknown"], "mitigation": "unknown", "evidence": []}
+ ],
+ "assumptions": [{"id": "flag_stripped", "critical": true, "statement": "Userspace cannot set MSG_SPLICE_PAGES itself"}],
+ "limitations": ["Splicing into AF_ALG hash sockets is denied too"],
+ "evidence": [
+  {"id": "splice_use", "file": "crypto/af_alg.c", "function": "af_alg_sendmsg", "lines": [1, 1], "quote": "if (msg->msg_flags & MSG_SPLICE_PAGES) {", "supports": "This function handles spliced pages"},
+  {"id": "af_alg", "file": "include/linux/socket.h", "function": null, "lines": [1, 1], "quote": "#define AF_ALG 38", "supports": "The family's value"},
+  {"id": "msg_splice_pages", "file": "include/linux/socket.h", "function": null, "lines": [346, 346], "quote": "#define MSG_SPLICE_PAGES 0x8000000", "supports": "The flag's value"}
+ ]
+}

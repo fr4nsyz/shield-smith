@@ -838,7 +838,7 @@ mod tests {
             case["coverage"]["automatic"] = json!(false);
             let base = json!({"udp6_send": "allowed", "udp6_splice_more": "allowed", "l2tp6_splice_more": "allowed", "tcp6_splice": "allowed"});
             let step = json!({"ok": true, "leftover": []});
-            let vm = json!({"kernel": "7.2.0-test", "load": {"ok": true, "log": ""}, "baseline": base, "shielded": case["expect"],
+            let vm = json!({"kernel": "7.2.0", "load": {"ok": true, "log": ""}, "baseline": base, "shielded": case["expect"],
                             "unload": step, "bad_load": step, "after": base});
             Some(Bench { dir, spec, case, vm })
         }
@@ -1006,6 +1006,15 @@ mod tests {
     }
 
     #[test]
+    fn null_callers_are_found_when_the_kernel_function_has_another_name() {
+        let Some(mut b) = Bench::new("wrapper") else { return };
+        let args = json!([{"name": "ts", "kind": "pointer"}, {"name": "tz", "kind": "pointer", "null": "never"}]);
+        at_hook(&mut b, "settime", args, json!(["tz", ["timezone", "tz_minuteswest"]]));
+        let p = spec::check(&b.spec, &b.case["cve"]).1["problems"].to_string();
+        assert!(p.contains("kernel/time/time.c:91"), "{p}");
+    }
+
+    #[test]
     fn end_to_end_hook_arguments_must_match_on_the_tested_kernel() {
         for (name, got, want) in [
             ("one missing", json!(["struct msghdr*", "int"]), "REJECTED"),
@@ -1023,10 +1032,14 @@ mod tests {
     #[test]
     fn end_to_end_testing_another_kernel_than_analysed_must_be_accepted() {
         let Some(mut b) = Bench::new("kernel") else { return };
-        b.vm["kernel"] = json!("6.8.0-31-generic");
-        let (v, r) = b.verdict(same);
-        assert_eq!(v, "PARTIALLY_VERIFIED");
-        assert!(r["reasons_not_verified"].to_string().contains("analysed_7.2_tested_6.8.0-31-generic"), "{:#}", r["reasons_not_verified"]);
+        // Vendor and stable releases carry patches the analysed tree lacks.
+        for kernel in ["7.2.0-31-generic", "7.2.5", "6.8.0-31-generic"] {
+            b.vm["kernel"] = json!(kernel);
+            b.vm["environment"] = Value::Null;
+            let (v, r) = b.verdict(same);
+            assert_eq!(v, "PARTIALLY_VERIFIED", "{kernel}");
+            assert!(r["reasons_not_verified"].to_string().contains(&format!("analysed_7.2_tested_{kernel}")), "{:#}", r["reasons_not_verified"]);
+        }
         b.case["review"]["accepted_assumptions"].as_array_mut().unwrap().push(json!("analysed_7.2_tested_6.8.0-31-generic"));
         // Some clang versions never build the same bytes twice.
         b.vm["environment"] = Value::Null;

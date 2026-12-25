@@ -319,9 +319,17 @@ fn maps_used(insns: &[Option<Insn>]) -> Vec<String> {
     m
 }
 
+/// The 64-bit term whose bytes these are, if they were stored together. A
+/// pointer filled from the stack is then still known to be that pointer.
+fn whole(bytes: &[String]) -> Option<String> {
+    let t = bytes.first()?.strip_prefix("((_ extract 7 0) ")?.strip_suffix(')')?;
+    (bytes.len() == 8 && (0..8).all(|i| bytes[i] == format!("((_ extract {} {}) {t})", 8 * i + 7, 8 * i))).then(|| t.to_string())
+}
+
+/// `pointers` are the hook arguments the kernel verifier takes to be non-NULL.
 /// `spec_map` is the map whose pre-invocation state the spec's `map_present`
 /// and `map_value` describe.
-fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<&str>) -> R<Vec<Path>> {
+fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], pointers: &[String], spec_map: Option<&str>) -> R<Vec<Path>> {
     let mut done = Vec::new();
     // Always declared, so a spec may refer to them whatever the program reads.
     for d in ["map_present (Array (_ BitVec 64) Bool)", "map_value (Array (_ BitVec 64) (_ BitVec 64))",
@@ -437,8 +445,9 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<
                 let n = size_of(op);
                 let base = st.regs.get(&s).cloned().ok_or(format!("read of unset r{s} at {pc}"))?;
                 let v = match base {
-                    Reg::Ctx(o) => {
-                        let o = o + ins.off as i64;
+                    Reg::Ctx(moved) if moved != 0 => return Err(format!("load through a changed ctx at {pc}, which the kernel refuses")),
+                    Reg::Ctx(_) => {
+                        let o = ins.off as i64;
                         if n != 8 || o % 8 != 0 || o < 0 || (o / 8) as usize > args.len() {
                             return Err(format!("ctx load at {pc}"));
                         }
@@ -451,7 +460,11 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<
                         for i in 0..n as i64 {
                             bs.push(st.stack.get(&(o + i)).cloned().ok_or(format!("uninitialized stack read at {pc}"))?);
                         }
-                        let t = if n == 1 { bs[0].clone() } else { format!("(concat {})", bs.into_iter().rev().collect::<Vec<_>>().join(" ")) };
+                        let t = match whole(&bs) {
+                            Some(t) => t,
+                            None if n == 1 => bs[0].clone(),
+                            None => format!("(concat {})", bs.into_iter().rev().collect::<Vec<_>>().join(" ")),
+                        };
                         Val::T(if n == 8 { t } else { zext(&t, 8 * n as u32) })
                     }
                     Reg::Map(_) => return Err(format!("load from a map descriptor at {pc}")),
@@ -530,7 +543,7 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<
                     if s != 0 {
                         return Err(format!("non-helper call at {pc}"));
                     }
-                    helper(ins.imm, &mut st, sym, pc)?;
+                    helper(ins.imm, &mut st, sym, args, pc)?;
                     pc += 1;
                     continue;
                 }
@@ -559,7 +572,16 @@ fn run(insns: &[Option<Insn>], sym: &mut Sym, args: &[String], spec_map: Option<
                 }
                 let a = scalar(st.regs.get(&d), "compare operand", pc)?;
                 let b = if use_reg { scalar(st.regs.get(&s), "compare operand", pc)? } else { Val::C(ins.imm as i64 as u64) };
-                match cmp_sym(code, &a, &b, w)? {
+                let mut cond = cmp_sym(code, &a, &b, w)?;
+                // The kernel verifier may delete this test of a hook argument,
+                // so a NULL there can go either way.
+                if let (0x10 | 0x50, (Val::T(p), Val::C(0)) | (Val::C(0), Val::T(p))) = (code, (&a, &b)) {
+                    if pointers.contains(p) {
+                        let null = format!("(and {} (= {p} {}))", sym.fresh("tested", "Bool"), lit(0, 64));
+                        cond = Cmp::Sym(if code == 0x10 { null } else { format!("(not {null})") });
+                    }
+                }
+                match cond {
                     Cmp::Known(true) => pc = tgt,
                     Cmp::Known(false) => pc += 1,
                     Cmp::Sym(c) => {
@@ -598,7 +620,7 @@ fn clear_args(st: &mut State) {
     }
 }
 
-fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
+fn helper(hid: i32, st: &mut State, sym: &mut Sym, args: &[String], pc: usize) -> R<()> {
     // pid_tgid and uid_gid: stable within the invocation, referable from the spec.
     if hid == 14 || hid == 15 {
         st.regs.insert(0, Reg::S(Val::T(if hid == 14 { "self_tid" } else { "cur_uid_gid" }.into())));
@@ -690,6 +712,19 @@ fn helper(hid: i32, st: &mut State, sym: &mut Sym, pc: usize) -> R<()> {
         return Err(format!("helper {hid} at {pc}"));
     }
     let (dst, size, src) = (st.regs.get(&1).cloned(), st.regs.get(&2).cloned(), st.regs.get(&3).cloned());
+    // A copy of a hook argument, taken from the kernel stack, so it cannot
+    // fault. The kernel verifier treats the copy as a plain number.
+    if let (Some(Reg::Fp(d)), Some(Reg::S(Val::C(8))), Some(Reg::Ctx(o)), 4 | 113) = (&dst, &size, &src, hid) {
+        let arg = args.get(*o as usize / 8).filter(|_| *o >= 0 && o % 8 == 0).ok_or(format!("ctx copy at {pc}"))?;
+        let copy = sym.fresh("copy", "(_ BitVec 64)");
+        sym.decls.push(format!("(assert (= {copy} {arg}))"));
+        for i in 0..8 {
+            st.stack.insert(d + i, format!("((_ extract {} {}) {copy})", 8 * i + 7, 8 * i));
+        }
+        st.regs.insert(0, Reg::S(Val::C(0)));
+        clear_args(st);
+        return Ok(());
+    }
     let (Some(Reg::Fp(d)), Some(Reg::S(Val::C(n))), Some(Reg::S(sv))) = (dst, size, src) else {
         return Err(format!("probe_read args at {pc}"));
     };
@@ -906,6 +941,10 @@ fn model(obj: &str, spec: &Json, inc: &str, any_layout: bool) -> R<Model> {
     let mut sym = Sym::default();
     let args: Vec<String> = spec["args"].as_array().ok_or("spec.args")?.iter()
         .map(|a| sym.fresh(a.as_str().unwrap_or("arg"), "(_ BitVec 64)")).collect();
+    // A spec that does not say which arguments are pointers gets the stricter
+    // treatment for all of them.
+    let pointers: Vec<String> = spec["args"].as_array().into_iter().flatten().zip(&args)
+        .filter(|(a, _)| spec["pointers"].as_array().is_none_or(|p| p.contains(a))).map(|(_, s)| s.clone()).collect();
     let section = spec["hook"].as_str().ok_or("spec.hook")?;
     let mut insns = load_prog(obj, section)?;
     if any_layout {
@@ -922,7 +961,7 @@ fn model(obj: &str, spec: &Json, inc: &str, any_layout: bool) -> R<Model> {
     // The author of a lock shield chooses its map names. The slot the spec
     // describes is the one the shield claims.
     let claimed = if maps.len() > 1 && spec["map"].is_null() && spec["pattern"] == "lock" {
-        let claims: BTreeSet<String> = run(&insns, &mut Sym::default(), &args, None)?.into_iter().flat_map(|p| p.claims).collect();
+        let claims: BTreeSet<String> = run(&insns, &mut Sym::default(), &args, &pointers, None)?.into_iter().flat_map(|p| p.claims).collect();
         if claims.len() > 1 {
             return Err(format!("the program claims slots in more than one map: {}", claims.into_iter().collect::<Vec<_>>().join(", ")));
         }
@@ -940,7 +979,7 @@ fn model(obj: &str, spec: &Json, inc: &str, any_layout: bool) -> R<Model> {
         }
         (None, _) => None,
     };
-    let paths = run(&insns, &mut sym, &args, spec_map)?;
+    let paths = run(&insns, &mut sym, &args, &pointers, spec_map)?;
     let sp = build_spec(spec, &args, inc, any_layout)?;
     let mut unknown: Vec<String> = insns.iter().flatten().filter_map(|i| i.field.as_deref().map(offset_name)).chain(sp.offsets.iter().cloned()).collect();
     unknown.sort();

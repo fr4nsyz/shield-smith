@@ -81,7 +81,7 @@ The last one is what libbpf's relocation needs. A shield that reads a field at a
 
 It accepts one program with no maps, globals, function calls, kfuncs or other code in the object, and only the helpers `probe_read` (4), `get_current_uid_gid` (15) and `probe_read_kernel` (113). Anything else gives "unsupported", which blocks `VERIFIED`.
 
-NULL arguments are part of the comparison. The generated shield tests for them first, in argument order, so a failed read never decides such a call by accident. Each `"allow"` or `"deny"` adds a critical assumption for the reviewer: that no attack, or no normal use, arrives that way.
+NULL arguments are part of the comparison. The kernel verifier assumes hook arguments are never NULL and may delete a direct test of one, so the generated shield tests a copy, and the comparison refuses a shield that depends on a direct test. These tests come first, in argument order, so a failed read never decides such a call by accident. Each `"allow"` or `"deny"` adds a critical assumption for the reviewer: that no attack, or no normal use, arrives that way.
 
 It does not cover mistakes in libbpf itself, the kernel verifier's rewrites, the JIT, or kernel memory changing during the call. The report lists the assumptions it makes. Two of them are critical for every shield, so a reviewer must accept them: memory does not change between the check and the use, and the pointers followed are not NULL.
 
@@ -90,7 +90,7 @@ It does not cover mistakes in libbpf itself, the kernel verifier's rewrites, the
 A shield reads hook arguments by position. libbpf relocates fields, not arguments, and the kernel verifier accepts the read whatever the argument is. `inode_setattr`, for example, takes three arguments in v7.2 and two in Ubuntu's 6.8. So:
 
 - The test VM reads the hook's argument types from its own kernel. If they differ from the analysed source, the shield is `REJECTED`.
-- If the tested kernel is not the analysed version, the report adds a critical assumption that names both, such as `analysed_7.2_tested_6.8.0-31-generic`. A reviewer who accepts it accepts that pair only.
+- If the tested kernel is not exactly the analysed release, the report adds a critical assumption that names both, such as `analysed_7.2_tested_6.8.0-31-generic`. Stable updates (`7.2.5`) and vendor builds (`7.2.0-31-generic`) count as different, because both carry patches. A reviewer who accepts it accepts that pair only.
 
 A verdict therefore holds for the kernel named in the report. Nothing checks the arguments when the shield is loaded elsewhere: test on each kernel release you deploy to.
 

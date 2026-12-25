@@ -13,8 +13,14 @@ fetch() {
         echo "already present: $dst"
         return
     fi
+    if [ -d "$dst" ] && ! rmdir "$dst"; then
+        echo "incomplete: $dst; remove it and run this again"
+        return 1
+    fi
     echo "fetching $3 @ $4"
-    git init -q "$dst" && git -C "$dst" fetch -q --depth 1 "$3" "$4" && git -C "$dst" checkout -q FETCH_HEAD || return 1
+    # Renamed once complete, so an interrupted checkout is never used.
+    rm -rf "$dst.part"
+    git init -q "$dst.part" && git -C "$dst.part" fetch -q --depth 1 "$3" "$4" && git -C "$dst.part" checkout -q FETCH_HEAD && mv "$dst.part" "$dst" || return 1
     echo "done: $dst"
 }
 

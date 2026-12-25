@@ -92,7 +92,7 @@ fn null_arguments_follow_the_specification() {
         let mut v = base();
         v["args"][1]["null"] = json!(rule);
         let s = Spec::parse(&v).unwrap();
-        let check = format!("\tif (!ctx[1])\n\t\treturn {ret};\n");
+        let check = format!("\tif (!a_msg)\n\t\treturn {ret};\n");
         let c = s.to_c();
         assert_eq!(c.matches(&check).count(), 1, "{c}");
         let run = |c: &str| checker::translate::validate(&compile(c), &s, INC)["status"].clone();
@@ -107,6 +107,25 @@ fn null_arguments_follow_the_specification() {
         assert_eq!(a["critical"], true);
         let (script, _) = s.agreement_script(128);
         assert!(checker::z3(&script).unwrap().lines().all(|l| l == "unsat"), "{rule}: evaluator disagrees");
+    }
+}
+
+/// The kernel verifier takes hook arguments to be non-NULL and may delete a
+/// test of one, so a shield must not depend on such a test.
+#[test]
+fn a_null_test_the_kernel_may_delete_is_a_mismatch() {
+    let copy = "\t__u64 a_msg = 0;\n\tprobe_read_kernel(&a_msg, sizeof(a_msg), &args[1]);\n\tif (!a_msg)\n";
+    let direct = "\tif (!ctx[1])\n";
+    for rule in ["allow", "deny"] {
+        let mut v = base();
+        v["args"][1]["null"] = json!(rule);
+        let s = Spec::parse(&v).unwrap();
+        let c = s.to_c().replace(copy, direct);
+        assert_eq!(c.matches(direct).count(), 1, "{c}");
+        let run = |c: &str| checker::translate::validate(&compile(c), &s, INC)["status"].clone();
+        assert_eq!(run(&c), "mismatch", "{rule}: tested directly");
+        assert_eq!(run(&c.replace(direct, "\tvolatile __u64 a = ctx[1];\n\tif (!a)\n")), "mismatch", "{rule}: tested after a spill");
+        assert_eq!(run(&s.to_c()), "equivalent", "{rule}: as generated");
     }
 }
 

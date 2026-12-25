@@ -55,8 +55,15 @@ int shieldsmith_shield(__u64 *ctx)
 	__u64 p;
 	int ret = 0;
 ", self.cve, self.hash(), self.hook);
-        for (i, _, deny) in self.nullable() {
-            o += &format!("\tif (!ctx[{i}])\n\t\treturn {};\n", if deny { format!("-{errno}") } else { "0".into() });
+        // The kernel verifier takes ctx[i] itself to be non-NULL and may delete
+        // a test of it, so the test is on a copy. It also refuses loads through
+        // a changed ctx, so clang must not reuse &args[i] for ctx[i].
+        if !self.nullable().is_empty() {
+            o += "\t__u64 *args = ctx;\n\tasm volatile(\"\" : \"+r\"(args));\n";
+        }
+        for (i, a, deny) in self.nullable() {
+            let n = format!("a_{}", a.name);
+            o += &format!("\t__u64 {n} = 0;\n\tprobe_read_kernel(&{n}, sizeof({n}), &args[{i}]);\n\tif (!{n})\n\t\treturn {};\n", if deny { format!("-{errno}") } else { "0".into() });
         }
         for s in &self.state {
             let n = format!("s_{}", s.name);
@@ -154,6 +161,7 @@ int shieldsmith_shield(__u64 *ctx)
             "attack": self.with_args(self.attack.smt(&t)),
             "benign": format!("(or {} {})", self.with_args(format!("(or {} false)", permit.join(" "))), self.null_allowed()),
             "assumptions": self.null_assumptions(),
+            "pointers": self.args.iter().filter(|a| a.pointer).map(|a| a.name.clone()).collect::<Vec<_>>(),
         })
     }
 

@@ -32,6 +32,26 @@ fn c_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Functions in security.c that run a hook. Most are named security_<hook>,
+/// but settime, for one, is run by security_settime64.
+fn wrappers(tree: &Path, hook: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(tree.join("security/security.c")).unwrap_or_default();
+    let calls = [format!("call_int_hook({hook},"), format!("hook.{hook}(")];
+    let mut out = vec![format!("security_{hook}")];
+    let mut function = "";
+    for line in text.lines() {
+        if line.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            if let Some((head, _)) = line.split_once('(') {
+                function = head.rsplit([' ', '*']).next().unwrap_or("");
+            }
+        }
+        if calls.iter().any(|c| line.contains(c)) && function.starts_with("security_") && !out.iter().any(|o| o == function) {
+            out.push(function.into());
+        }
+    }
+    out
+}
+
 /// Every call of a hook in the kernel source, as ("file:line", arguments).
 /// Kept for the life of the process: reading the whole tree takes seconds.
 fn hook_calls(hook: &str) -> Vec<(String, Vec<String>)> {
@@ -44,7 +64,7 @@ fn hook_calls(hook: &str) -> Vec<(String, Vec<String>)> {
     let tree = kernel_tree();
     let mut files = vec![];
     c_files(&tree, &mut files);
-    let names = [format!("security_{hook}("), format!("call_int_hook({hook},")];
+    let names: Vec<String> = wrappers(&tree, hook).iter().map(|w| format!("{w}(")).chain([format!("call_int_hook({hook},")]).collect();
     let scan = |files: &[PathBuf]| {
         let mut out: Calls = vec![];
         for f in files {
@@ -192,16 +212,12 @@ pub fn path_status(case: &Value, sc: &Value, vm: &Value) -> Vec<Value> {
     }).collect()
 }
 
-/// "7.2" of "7.2.0-31-generic".
-fn major_minor(release: &str) -> String {
-    release.split(['.', '-']).take(2).collect::<Vec<_>>().join(".")
-}
-
 /// Citations, hook list and call graph describe one kernel, and the tests may
-/// run on another. The id names both, so accepting one pair accepts no other.
+/// run on another: a later stable release or a vendor's build counts, since
+/// both carry patches. The id names both, so accepting one pair accepts no other.
 fn kernel_assumption(sc: &Value, tested: Option<&str>) -> Option<Value> {
     let (analysed, tested) = (sc["spec"]["source_tree"].as_str()?, tested?);
-    (major_minor(analysed) != major_minor(tested)).then(|| json!([{"id": format!("analysed_{analysed}_tested_{tested}"), "critical": true,
+    (tested != analysed && tested.strip_suffix(".0") != Some(analysed)).then(|| json!([{"id": format!("analysed_{analysed}_tested_{tested}"), "critical": true,
         "statement": format!("the attack paths, hook placement and cited code of Linux {analysed} also hold on the tested kernel {tested}")}]))
 }
 
